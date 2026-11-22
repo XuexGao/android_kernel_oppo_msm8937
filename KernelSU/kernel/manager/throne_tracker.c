@@ -105,7 +105,16 @@ static FILLDIR_RETURN_TYPE my_actor(struct dir_context *ctx, const char *name, i
     if (d_type == DT_REG && !strncmp(name, "base.apk", 8)) {
         if (maybe_manager_apk_dir(my_ctx->parent_dir)) {
             snprintf(candidate_path, DATA_PATH_LEN, "%s/%.*s", my_ctx->parent_dir, namelen, name);
-            strcpy(cached_manager_apk_path, candidate_path);
+            /* 注意：这里**不能**写 cached_manager_apk_path。
+             * 原代码在验签之前就把候选路径缓存下来，于是只要扫到
+             * /data/app/.../base.apk（不管是不是管理器、不管签名过不过），
+             * 缓存就被污染。下次 track_throne() 走到
+             *   「cached_manager_apk_path 非空 && 该路径仍存在」
+             * 就直接 "manager apk path unchanged, skip search!" 跳过整个
+             * 搜索，永远轮不到 is_manager_apk() 重新验签 —— 换成签名正确
+             * 的管理器也救不回来，表现为「管理器一直认不到内核」。
+             * 缓存只在验签通过、真正 crown 之后再写（见 search_manager）。
+             */
         }
         // As soon as we met the base.apk, we can stop
         return FILLDIR_ACTOR_STOP;
@@ -176,17 +185,25 @@ static void search_manager(const char *path, int depth, struct list_head *uid_da
             if (!strstarts(candidate_path, "/data/ap"))
                 goto skip_iterate;
 
-			// As soon as we get the manager apk path, we can stop
-            stop = 1;
-
             bool is_manager = is_manager_apk(candidate_path);
             pr_info("Found manager base.apk at path: %s, is_manager: %d\n", candidate_path, is_manager);
+
+            /* 只有验签通过才停。原代码在验签前就 stop = 1，
+             * 于是 /data/app 里第一个命中的 base.apk（哪怕不是管理器、
+             * 哪怕签名不对）会让整轮扫描就此结束，真正装在后面的管理器
+             * 永远没机会被扫到。 */
+            if (is_manager)
+                stop = 1;
 
             // Only crown if signature verification pass
             if (unlikely(!is_manager))
                 goto skip_iterate;
 
             crown_manager(candidate_path, uid_data);
+            /* 验签通过、crown 之后才记缓存，保证缓存里只可能出现
+             * 「已验证过的管理器路径」。 */
+            strncpy(cached_manager_apk_path, candidate_path, DATA_PATH_LEN - 1);
+            cached_manager_apk_path[DATA_PATH_LEN - 1] = '\0';
 
         skip_iterate:
             list_del(&pos->list);
