@@ -7,6 +7,15 @@ static struct apk_sign_key {
     unsigned size;
     const char *sha256;
 } apk_sign_keys[] = {
+    /* SukiSU-Nova 官方发行版 v3.0.0 的签名。
+     * 实测（2026-11-22）三个架构的 APK 证书完全一致：
+     *   SukiSU_Nova_v3.0.0_35000-{arm64-v8a,armeabi-v7a,x86_64}-release.apk
+     *   证书长度 0x360，证书 SHA256 = f102be32...
+     * 上游源码（builtin / builtin-new / main）里都没有收录这条，只收到 SukiSU
+     * 的旧证书 0x35c/947ae944，于是刷完装官方管理器会出现「模块能用、管理器
+     * 认不到内核」——内核在 is_manager_apk() 验签失败，就不认这个包是管理器。
+     */
+    { 0x360, "f102be326e5be510146e032fb2de9fc607157bae9e0b4e829c5238ab72c22bc9" }, // SukiSU-Nova 官方发行版
     { 0x35c, "947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef" }, // SukiSU
     { 0x396, "f415f4ed9435427e1fdf7f1fccd4dbc07b3d6b8751e4dbcec6f19671f427870b" }, // RKSU
     { 0x033b, "c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6" }, // KSU
