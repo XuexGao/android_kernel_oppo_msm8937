@@ -220,6 +220,7 @@ CONFIG_L2TP_V3=y
 CONFIG_L2TP_IP=y
 CONFIG_L2TP_ETH=y
 CONFIG_BRIDGE=y
+CONFIG_BRIDGE_NETFILTER=y
 CONFIG_NET_SCHED=y
 CONFIG_NET_SCH_HTB=y
 CONFIG_NET_SCH_PRIO=y
@@ -755,3 +756,36 @@ CONFIG_VIRTUALIZATION=y
 CONFIG_KVM=y
 CONFIG_KVM_ARM_HOST=y
 CONFIG_IRQ_BYPASS_MANAGER=y
+
+# ---- LXC 容器支持补齐 --------------------------------------------------------
+# bef4aad4f 的 Docker 区块已覆盖 namespace 全集、cgroup 基础控制器、
+# veth/bridge、overlayfs、iptables 等。以下补 LXC 实际运行仍缺的部分。
+# 每一项都逐个确认过在 4.9.337 Kconfig 中存在，并核对了生成的 .config。
+
+# 1) cgroup v1 net_cls 控制器 —— LXC 把容器流量归类必须靠它，
+#    缺了 CONFIG_NET_CLS_CGROUP，lxc-cgroup 设置 net_cls.classid 会直接失败。
+CONFIG_NET_CLS_CGROUP=y
+# 2) 配合 net_cls 的 tc 动作框架（当前已是 y，显式重申防上游改动回退）。
+CONFIG_NET_CLS_ACT=y
+# 3) VLAN —— LXC 桥接做 VLAN 隔离时需要，否则 ip link ... type vlan 失败。
+CONFIG_VLAN_8021Q=y
+CONFIG_BRIDGE_VLAN_FILTERING=y
+# 4) IPVLAN —— LXC 的 L3 模式网卡，依赖 NET_L3_MASTER_DEV。
+CONFIG_NET_L3_MASTER_DEV=y
+CONFIG_IPVLAN=y
+# 5) LXC 网络脚本常用的 xt 匹配/目标。
+CONFIG_NETFILTER_XT_MATCH_PHYSDEV=y
+CONFIG_NETFILTER_XT_TARGET_CHECKSUM=y
+# 6) DEVTMPFS：容器/恢复环境里 mount -t devtmpfs 需要它编译进内核。
+#    ⚠️ 刻意不开 DEVTMPFS_MOUNT —— 那会在启动时把 /dev 提前挂成 devtmpfs，
+#    与 Android init 自己挂 tmpfs 到 /dev 的流程冲突，已确认有变砖风险，
+#    所以只开 DEVTMPFS 本体，由 userspace 按需挂载。
+CONFIG_DEVTMPFS=y
+# 7) 容器内进程审计（seccomp 已开，补 AUDITSYSCALL 便于排查被拦截的系统调用）。
+CONFIG_AUDITSYSCALL=y
+#
+# 刻意不做的两项：
+#   - CONFIG_CFS_BANDWIDTH：本平台 CONFIG_SCHED_WALT=y，而它的 Kconfig 是
+#     "depends on !SCHED_WALT"，写了也不会生效。WALT 是 QCOM 调度的核心，
+#     不能为了 cpu.cfs_quota_us 关掉它。LXC 的 CPU 限制改用 cpuset + cpu.shares。
+#   - CONFIG_CGROUP_HUGETLB：arm64 走 THP，无 HUGETLB_PAGE，依赖不成立。
