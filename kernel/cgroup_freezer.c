@@ -457,15 +457,35 @@ static u64 freezer_parent_freezing_read(struct cgroup_subsys_state *css,
  * 写 0 解冻），并额外提供 "cgroup.events" 里的 frozen 字段供 poll。
  * 这里复用已有的 freezer_change_state()，它本身是递归的，行为和 v1 一致。
  */
+/*
+ * cgroup.freeze 是 cgroup 核心的 base 文件（cft->ss == NULL），所以
+ * seq_css()/of_css() 返回的是 &cgrp->self —— 那是 struct cgroup 里的
+ * cgroup_subsys_state，**不是** struct freezer 的 css，不能拿去做
+ * container_of(css, struct freezer, css)，否则读出来是垃圾、写入会踩坏内存。
+ * 必须自己按 freezer 子系统去取对应的 css。
+ */
+static struct freezer *cgrp_freezer_get(struct cgroup *cgrp)
+{
+	/* cgroup_get_e_css 会 pin 住 css，调用方用完必须 css_put() */
+	return css_freezer(cgroup_get_e_css(cgrp, &freezer_cgrp_subsys));
+}
+
 int freezer_freeze_read(struct seq_file *m, void *v)
 {
-	struct cgroup_subsys_state *css = seq_css(m);
-	struct freezer *freezer = css_freezer(css);
+	struct cgroup *cgrp = seq_css(m)->cgroup;
+	struct freezer *freezer = cgrp_freezer_get(cgrp);
+	int frozen = 0;
+
+	if (!freezer)
+		return -ENODEV;
 
 	mutex_lock(&freezer_mutex);
-	seq_put_decimal_ull(m, "", (bool)(freezer->state & CGROUP_FROZEN));
-	seq_putc(m, '\n');
+	frozen = (bool)(freezer->state & CGROUP_FROZEN);
 	mutex_unlock(&freezer_mutex);
+	css_put(&freezer->css);
+
+	seq_put_decimal_ull(m, "", frozen);
+	seq_putc(m, '\n');
 
 	return 0;
 }
@@ -473,15 +493,22 @@ int freezer_freeze_read(struct seq_file *m, void *v)
 ssize_t freezer_freeze_write(struct kernfs_open_file *of,
 				    char *buf, size_t nbytes, loff_t off)
 {
-	struct freezer *freezer = css_freezer(of_css(of));
+	struct cgroup *cgrp = of_css(of)->cgroup;
+	struct freezer *freezer = cgrp_freezer_get(cgrp);
 	bool freeze;
 	int ret;
 
+	if (!freezer)
+		return -ENODEV;
+
 	ret = kstrtobool(strstrip(buf), &freeze);
-	if (ret)
+	if (ret) {
+		css_put(&freezer->css);
 		return ret;
+	}
 
 	freezer_change_state(freezer, freeze);
+	css_put(&freezer->css);
 	return nbytes;
 }
 
