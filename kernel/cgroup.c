@@ -235,6 +235,16 @@ struct cgroup_namespace init_cgroup_ns = {
 static u16 have_canfork_callback __read_mostly;
 
 static struct file_system_type cgroup2_fs_type;
+/*
+ * cgroup.freeze 的读写由 freezer 子系统实现（kernel/cgroup_freezer.c）。
+ * 它注册在 cgroup 核心的 base 文件表里，而不是 freezer 的接口表里 ——
+ * 这样每个 cgroup（含根）都有 cgroup.freeze，不需要先通过
+ * cgroup.subtree_control 启用 freezer 控制器才能看到它。
+ */
+extern int freezer_freeze_read(struct seq_file *m, void *v);
+extern ssize_t freezer_freeze_write(struct kernfs_open_file *of,
+				     char *buf, size_t nbytes, loff_t off);
+
 static struct cftype cgroup_dfl_base_files[];
 static struct cftype cgroup_legacy_base_files[];
 
@@ -5088,6 +5098,11 @@ static struct cftype cgroup_dfl_base_files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.file_offset = offsetof(struct cgroup, events_file),
 		.seq_show = cgroup_events_show,
+	},
+	{
+		.name = "cgroup.freeze",
+		.seq_show = freezer_freeze_read,
+		.write = freezer_freeze_write,
 	},
 #ifdef CONFIG_PSI
 	{
