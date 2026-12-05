@@ -1410,6 +1410,11 @@ source "drivers/acpi/Kconfig"
 
 source "fs/Kconfig"
 
+# virt/Kconfig 在本树被清空过，导致 KVM_MMIO / KVM_ASYNC_PF 等符号不存在，
+# 进而 arch/arm64/kvm/Kconfig 里 select 它们的 KVM 项永远不成立，
+# 最终 .config 里连 CONFIG_KVM 都不会出现。这里补回来。
+source "virt/Kconfig"
+
 source "arch/arm64/kvm/Kconfig"
 
 source "arch/arm64/Kconfig.debug"

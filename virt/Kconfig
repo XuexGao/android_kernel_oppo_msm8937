@@ -1,0 +1,8 @@
+#
+# Virtualization configuration
+#
+
+source "virt/lib/Kconfig"
+# 注意：virt/kvm/Kconfig 已由 arch/arm64/kvm/Kconfig 的第 5 行 source，
+# 这里不要再 source 一次（重复 source 会导致符号重复定义）。
+
