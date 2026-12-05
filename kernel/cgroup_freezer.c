@@ -450,6 +450,41 @@ static u64 freezer_parent_freezing_read(struct cgroup_subsys_state *css,
 	return (bool)(freezer->state & CGROUP_FREEZING_PARENT);
 }
 
+/*
+ * cgroup v2 接口：cgroup.freeze
+ *
+ * v1 用 "state"（FROZEN/THAWED 字符串），v2 规定用 "freeze"（写 1 冻结、
+ * 写 0 解冻），并额外提供 "cgroup.events" 里的 frozen 字段供 poll。
+ * 这里复用已有的 freezer_change_state()，它本身是递归的，行为和 v1 一致。
+ */
+static int freezer_freeze_read(struct seq_file *m, void *v)
+{
+	struct cgroup_subsys_state *css = seq_css(m);
+	struct freezer *freezer = css_freezer(css);
+
+	mutex_lock(&freezer_mutex);
+	seq_put_decimal_ull(m, "", (bool)(freezer->state & CGROUP_FROZEN));
+	seq_putc(m, '\n');
+	mutex_unlock(&freezer_mutex);
+
+	return 0;
+}
+
+static ssize_t freezer_freeze_write(struct kernfs_open_file *of,
+				    char *buf, size_t nbytes, loff_t off)
+{
+	struct freezer *freezer = css_freezer(of_css(of));
+	bool freeze;
+	int ret;
+
+	ret = kstrtobool(strstrip(buf), &freeze);
+	if (ret)
+		return ret;
+
+	freezer_change_state(freezer, freeze);
+	return nbytes;
+}
+
 static struct cftype files[] = {
 	{
 		.name = "state",
@@ -470,6 +505,17 @@ static struct cftype files[] = {
 	{ }	/* terminate */
 };
 
+/* cgroup v2 的接口表：只有 freeze 一个文件 */
+static struct cftype dfl_files[] = {
+	{
+		.name = "freeze",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = freezer_freeze_read,
+		.write = freezer_freeze_write,
+	},
+	{ }	/* terminate */
+};
+
 struct cgroup_subsys freezer_cgrp_subsys = {
 	.css_alloc	= freezer_css_alloc,
 	.css_online	= freezer_css_online,
@@ -478,4 +524,5 @@ struct cgroup_subsys freezer_cgrp_subsys = {
 	.attach		= freezer_attach,
 	.fork		= freezer_fork,
 	.legacy_cftypes	= files,
+	.dfl_cftypes	= dfl_files,
 };
