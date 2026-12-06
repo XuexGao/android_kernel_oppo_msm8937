@@ -1,0 +1,241 @@
+name: Build 7.3 Kernel
+
+# 构建 Android Common Kernel (ACK) android18-7.3 —— Linux 7.3.0。
+#
+# 基线来源：
+#   https://github.com/aosp-mirror-neo/kernel_common  分支 android18-7.3
+#   VERSION 7 / PATCHLEVEL 3 / SUBLEVEL 0
+#
+# 为什么不是官方 googlesource：本机/CI 网络下 android.googlesource.com
+# 的 443 不通；GitHub 上的 aosp-mirror/kernel_common 停更于 2025-11-19
+# 且没有 android18 分支。aosp-mirror-neo 同步到 2026-12，带该分支。
+#
+# 本 workflow 只做一件事：把 ACK 7.3 基线本身编出来，产出
+# Image / Image.gz / DTB，作为后续 OPPO 板级移植的对照基准。
+#
+# ⚠️ 现阶段的定位（和 6.12 分支一样，但更早期）：
+#   · 这个内核**还不能刷进 OPPO 手机启动**。
+#   · OPPO 板级定制（msm8953-oppo-*.dts、msm8953-oppo_defconfig、
+#     panel-oppo-*、oppo bq27541 电量计、vooc、drivers/gpu/msm）
+#     在 6.12-test 上经过 139 次提交 / 26 轮真机 bring-up 才稳定，
+#     尚未移植到 7.3。没有它们，出来的 Image 只能证明"7.3 源码
+#     本身能编过"，不能启动。
+#
+# 工具链用 GCC：ACK 的 GKI 配置面向 clang，但我们不用 LTO/CFI
+# 那些 clang-only 特性，GCC 够用且 runner 上现成。
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: '要构建的 defconfig'
+        required: false
+        default: 'gki_defconfig'
+        type: choice
+        options:
+          - gki_defconfig
+          - defconfig
+          - msm8953-oppo_defconfig
+      publish_release:
+        description: '是否发布到 GitHub Releases'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - 7.3-test
+    paths:
+      - '.github/workflows/build-7.3.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装编译依赖
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          # libdw-dev 是 scripts/gendwarfksyms 需要的（GKI 的 CFI 用）。
+          # 在 7.3 上缺它会在 scripts 阶段直接 fatal error:
+          #   gendwarfksyms.h:6:10: fatal error: dwarf.h: No such file
+          sudo apt-get install -y -qq \
+            build-essential bc bison flex \
+            gcc-aarch64-linux-gnu \
+            libssl-dev libelf-dev libdw-dev \
+            device-tree-compiler ccache \
+            python3 rsync cpio kmod zstd zip xz-utils
+
+      - name: 工具链版本
+        run: |
+          set -euo pipefail
+          aarch64-linux-gnu-gcc --version | head -1
+          make --version | head -1
+          ccache --version | head -1
+
+      - name: CCache 缓存
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: kernel73-${{ inputs.defconfig || 'gki_defconfig' }}-${{ github.ref_name }}
+          restore-keys: |
+            kernel73-${{ inputs.defconfig || 'gki_defconfig' }}-${{ github.ref_name }}-
+            kernel73-${{ inputs.defconfig || 'gki_defconfig' }}-
+            kernel73-
+          max-size: 2G
+
+      - name: 配置内核
+        run: |
+          set -euo pipefail
+          CFG="${{ inputs.defconfig || 'gki_defconfig' }}"
+          if [ ! -f "arch/arm64/configs/$CFG" ]; then
+            echo "::error::找不到 defconfig: arch/arm64/configs/$CFG"
+            echo "可用的 defconfig："
+            ls arch/arm64/configs/
+            exit 1
+          fi
+          echo "CFG=${CFG}" >> "$GITHUB_ENV"
+
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- "$CFG"
+
+          # ---- 必须关掉 CONFIG_HEADERS_INSTALL ----
+          #
+          # ACK 7.3 里有 15 个 uapi 头缺少 "WITH Linux-syscall-note"
+          # （batman_adv.h / bpfilter.h / ion.h / virtio_*.h 等）。
+          # HEADERS_INSTALL=y 会让 archprepare 依赖 headers 目标，
+          # 于是 scripts/headers_install.sh 的 SPDX 校验必然失败：
+          #   error: include/uapi/linux/bpfilter.h: missing
+          #          "WITH Linux-syscall-note" for SPDX-License-Identifier
+          # 这些是上游文件自己的问题，不是本仓库引入的。
+          # 编译内核不需要安装 uapi 头文件，直接关掉。
+          ./scripts/config --file .config -d HEADERS_INSTALL
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+          echo "--- 关键配置确认 ---"
+          grep -E '^CONFIG_(HEADERS_INSTALL|ARCH_HAS_DMA_OPS|MODULES|PSTORE)=' .config || true
+          grep -E '^CONFIG_ARM64_VA_BITS' .config || true
+
+      - name: 编译内核
+        run: |
+          set -euo pipefail
+          export KBUILD_BUILD_USER="XuexGao"
+          export KBUILD_BUILD_HOST="localhost"
+          export KBUILD_BUILD_TIMESTAMP="$(date -u +'%a %d %b %Y %H:%M:%S UTC')"
+
+          # CC="ccache gcc" 与 CROSS_COMPILE 一起给出，
+          # 内核的 cc-option 探测才能正常走。
+          make ARCH=arm64 \
+            CC="ccache aarch64-linux-gnu-gcc" \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            -j"$(nproc)" dtbs 2>&1 | tee build.log
+
+          make ARCH=arm64 \
+            CC="ccache aarch64-linux-gnu-gcc" \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            -j"$(nproc)" Image.gz 2>&1 | tee -a build.log
+
+          echo "::group::CCache 统计"
+          ccache -s || true
+          echo "::endgroup::"
+
+          test -f arch/arm64/boot/Image.gz || {
+            echo "::error::未产出 Image.gz"
+            exit 1
+          }
+
+      - name: 产物自检
+        run: |
+          set -euo pipefail
+          echo "=== 内核版本 ==="
+          KREL="$(make -s ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease)"
+          echo "kernelrelease = ${KREL}"
+          case "$KREL" in
+            7.3.*) echo "  OK   版本为 7.3.x" ;;
+            *) echo "::error::版本不是 7.3.x，实际为 ${KREL}"; exit 1 ;;
+          esac
+          echo "${KREL}" > /tmp/krel.txt
+
+          echo "=== 内核产物 ==="
+          ls -lh arch/arm64/boot/Image.gz
+          gzip -dc arch/arm64/boot/Image.gz > /tmp/Image.raw
+          IMG=$(stat -c %s /tmp/Image.raw)
+          echo "Image(解压后) = ${IMG} bytes ($((IMG / 1024 / 1024)) MiB)"
+
+          echo "=== 版本字符串确实编进了内核 ==="
+          if strings -a /tmp/Image.raw | grep -q "Linux version ${KREL}"; then
+            echo "  OK   Image 内含 'Linux version ${KREL}'"
+          else
+            echo "::warning::未在 Image 中找到版本串（可能是压缩/分段原因）"
+          fi
+
+          echo "=== 设备树产物（MSM8953 平台是否编出）==="
+          ls arch/arm64/boot/dts/qcom/ 2>/dev/null | grep -E 'msm8953|msm8937' | head -10 || true
+          N=$(ls arch/arm64/boot/dts/qcom/*.dtb 2>/dev/null | wc -l)
+          echo "DTB 总数 = ${N}"
+          test "$N" -gt 0 || { echo "::error::没有任何 DTB 产出"; exit 1; }
+
+          echo "=== 内嵌 .config 可提取（IKCONFIG）==="
+          grep -E '^CONFIG_IKCONFIG' .config || true
+
+      - name: 打包产物
+        run: |
+          set -euo pipefail
+          KREL="$(cat /tmp/krel.txt)"
+          DATE="$(date +'%Y%m%d')"
+          CFG="${CFG}"
+
+          mkdir -p out
+          cp arch/arm64/boot/Image.gz out/Image.gz
+          gzip -dc arch/arm64/boot/Image.gz > out/Image
+
+          # 只取 MSM8953/MSM8937 相关 dtb，避免把几百个无关平台打进去
+          for dtb in arch/arm64/boot/dts/qcom/msm8953-*.dtb \
+                     arch/arm64/boot/dts/qcom/msm8937-*.dtb; do
+            [ -f "$dtb" ] && cp "$dtb" out/ || true
+          done
+
+          cat > out/meta.env <<EOF
+          KERNEL_RELEASE=${KREL}
+          BASE=ACK android18-7.3
+          CONFIG=${CFG}
+          COMMIT=$(git rev-parse --short HEAD)
+          BUILD_DATE=${DATE}
+          EOF
+
+          echo "=== out/ ==="
+          ls -la out/
+
+          ZIP="v73_ack_${CFG%.*}_${DATE}.zip"
+          (cd out && zip -r9 "../${ZIP}" .)
+          echo "已打包 $ZIP"
+          echo "ZIP=${ZIP}" >> "$GITHUB_ENV"
+
+      - name: 上传构建产物（Artifact）
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-7.3-ack
+          path: |
+            ${{ env.ZIP }}
+            build.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 失败时上传构建日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildlog-7.3
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
