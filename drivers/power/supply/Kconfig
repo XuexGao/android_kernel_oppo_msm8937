@@ -1203,3 +1203,9 @@ config MACSMC_POWER
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
 endif # POWER_SUPPLY
+
+source "drivers/power/supply/qcom/Kconfig"
+
+source "drivers/power/supply/oppo/Kconfig"
+
+

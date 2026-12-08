@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * OPPO R9s / R9sk (MSM8953) —— mainline 6.12 公共部分
+ *
+ * 以 arch/arm64/boot/dts/qcom/msm8953-motorola-potter.dts 为蓝本改写。
+ * 选 potter 做参考的原因：它和 R9s 是同一套芯片组合
+ *   MSM8953 + PM8953 + PMI8950
+ * 触摸屏也都挂在 i2c_3 的 0x20 上（Synaptics），所以绝大多数节点
+ * 可以 1:1 照搬，只需要改机型标识、中断/复位 GPIO 和 board-id。
+ *
+ * 真机参数来源：本仓库 4.19 分支
+ *   arch/arm64/boot/dts/vendor/qcom/oppo-msm8953/
+ *     msm8953-mtp.dtsi / 16017/ / 16027/
+ *
+ * ⚠ 现状说明：这是 mainline 意义上的"能启动的 Linux"，
+ *   不是 Android/LOS 内核。缺少的 vendor 栈见 6.12-test 分支的 README。
+ */
+
+#include <dt-bindings/leds/common.h>
+#include "msm8953.dtsi"
+#include "pm8953.dtsi"
+#include "pmi8950.dtsi"
+
+/*
+ * mainline 的 msm8953.dtsi 带 cont_splash_mem 与 qseecom_mem 两个
+ * reserved-memory 节点，但地址是按其他机型给的。这里删掉，改由本文件
+ * 按 R9s 的实际布局重新声明。
+ */
+/delete-node/ &cont_splash_mem;
+/delete-node/ &qseecom_mem;
+
+/ {
+	chassis-type = "handset";
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * 原来这里是 simple-framebuffer（simpledrm 直接映射 bootloader
+		 * 留下的连续 framebuffer）。现在改成真正的 MDSS/DSI 链路：
+		 * 面板由 oppo,r63452-cmd / oppo,ea8064-cmd 两个 DRM panel 驱动接管。
+		 *
+		 * 这里刻意不再声明 framebuffer 节点 —— simpledrm 和 mdss 同时
+		 * 拥有同一块屏幕会打架（一个写线性 framebuffer、一个配 MDP/DSI），
+		 * 结果是花屏。
+		 *
+		 * 想回退到 simpledrm 做对照实验时，把原来的 framebuffer@90001000
+		 * 节点加回来、并把下面 &mdss/&mdp/&mdss_dsi0 的 status 设回 disabled。
+		 */
+	};
+
+	/*
+	 * 音量键。GPIO 号取自 4.19 分支
+	 * oppo-msm8953/msm8953-mtp.dtsi 的 gpio_keys 节点。
+	 * 电源键走 pm8953_resin（见文件末尾）。
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		/*
+		 * 注意：msm8953.dtsi 里 gpio_key_default 只配了 gpio85
+		 * （音量上）。音量下是 gpio86，必须单独配一份 pinctrl，
+		 * 否则 gpio86 保持默认状态（可能是 disable/no-pull），
+		 * 按键读不到稳定的电平 —— 表现为音量下键时好时坏
+		 * 或完全没反应。
+		 */
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio_key_default>, <&gpio_key_down_default>;
+
+		key-volume-up {
+			label = "Volume Up";
+			gpios = <&tlmm 85 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+		};
+
+		key-volume-down {
+			label = "Volume Down";
+			gpios = <&tlmm 86 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+		};
+	};
+
+	reserved-memory {
+		/*
+		 * 0x84300000 起 32MB：TZ/secure app 区。
+		 * 4.19 分支里 OPPO 把 other_ext_mem 放在 0x84a00000，
+		 * 但 mainline 用 qseecom 整块保护更保守，先按 potter 的取法。
+		 */
+		qseecom_mem: qseecom@84300000 {
+			reg = <0x0 0x84300000 0x0 0x2000000>;
+			no-map;
+		};
+
+		/* bootloader 交接的 framebuffer，标记为不可回收 */
+		cont_splash_mem: cont-splash@90001000 {
+			reg = <0x0 0x90001000 0x0 (1080 * 1920 * 3)>;
+			no-map;
+		};
+
+		reserved@aefd2000 {
+			reg = <0x0 0xaefd2000 0x0 0x2e000>;
+			no-map;
+		};
+
+		reserved@eefe4000 {
+			reg = <0x0 0xeefe4000 0x0 0x1c000>;
+			no-map;
+		};
+
+		/*
+		 * ramoops 地址必须与设备 bootloader 实际保留的区域一致。
+		 *
+		 * 实测（4.9 LineageOS 内核启动日志）：
+		 *     ramoops: attached 0x800000@0xb0000000, ecc: 0/0
+		 * 即基址 0xb0000000、总长 8 MiB。
+		 *
+		 * 我一开始写的 0xef000000 / 0x80000 是错的 —— 那是我按
+		 * msm8953-mainline 的假设填的，设备上根本不在那里。结果是内核
+		 * panic 时 pstore 写到一个没人读的地方，重启后 /sys/fs/pstore
+		 * 永远是空的，等于**没有任何崩溃日志可查**。
+		 *
+		 * 分区布局沿用 4.9 的分配（console 占大头，因为 panic 时最需要
+		 * 的就是 dmesg）：
+		 *     console 0x400000 (4 MiB)
+		 *     pmsg    0x100000 (1 MiB)
+		 *     record  0x300000 (3 MiB)
+		 */
+		/*
+		 * ramoops@b0000000 —— 回到与 4.9/TWRP 相同的位置。
+		 *
+		 * 之前试过挪到 0xb0800000 / 0xb0600000 想避开 TWRP 覆盖，
+		 * 但 ramoops 是这台设备**唯一的 console 后端**（没有串口，
+		 * tty0 没有实际输出），一旦新位置的注册有任何问题，
+		 * 内核在 0.17s 之后的所有 printk 就无处可去，
+		 * 连"注册失败"这条错误本身都打不出来 —— 表现为彻底静默。
+		 *
+		 * 所以不再动地址：保持在 0xb0000000，与 4.9 一致，
+		 * 保证 6.12 一定能注册成功、一定能留下日志。
+		 * （代价是进 TWRP 后会被 4.9 覆盖，但至少 6.12 自己
+		 *   panic/重启时的 dmesg-ramoops 能保住 —— 上一轮就是靠它
+		 *   定位到 bq27541 的 NULL deref。）
+		 */
+		 ramoops: ramoops@b0000000 {
+			compatible = "ramoops";
+			reg = <0x0 0xb0000000 0x0 0x800000>;
+			console-size = <0x400000>;
+			ftrace-size = <0>;
+			record-size = <0x300000>;
+			pmsg-size = <0x100000>;
+			ecc-size = <0>;
+			no-map;
+			/*
+			 * 关键：默认 max-reason = 2 (KMSG_DUMP_OOPS)，
+			 * 只记录 oops/panic。而"开机几秒后正常重启"走的是
+			 * KMSG_DUMP_SHUTDOWN(=4)，大于 2 → **根本不会写**。
+			 *
+			 * 这解释了两次实测的差异：
+			 *   · 6.12 panic 那次 → 留下 dmesg-ramoops-0.enc.z (Panic#2)
+			 *   · 6.12 正常重启这次 → 什么都没留下
+			 *
+			 * 更关键的是：record 区恰好是 TWRP 的 4.9 内核**从不覆盖**
+			 * 的地方（4.9 不 panic，不写 record 区）。所以只要 6.12
+			 * 肯往 record 写，日志在进 TWRP 之后就能保住 ——
+			 * 这是这台设备上唯一可靠的抓日志通道（console 区会被
+			 * 4.9 持续覆盖，pmsg 同理）。
+			 *
+			 * 5 = KMSG_DUMP_MAX，记录全部类型：
+			 *   UNDEF(0) PANIC(1) OOPS(2) EMERG(3) SHUTDOWN(4)
+			 */
+			max-reason = <5>;
+		};
+	};
+
+	/*
+	 * 触摸屏的两路使能（对应 vendor 的 enable1v8 / enable2v8 gpio）。
+	 * 用 gpio 控制的 fixed regulator 表达，让 rmi4 驱动按标准
+	 * vdd-supply / vio-supply 去 enable。
+	 */
+	touch_1v8: regulator-touch-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "touch_1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 134 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <100>;
+	};
+
+	touch_2v8: regulator-touch-2v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "touch_2v8";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 132 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <100>;
+	};
+
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&hsusb_phy {
+	vdd-supply = <&pm8953_l3>;
+	vdda-pll-supply = <&pm8953_l7>;
+	vdda-phy-dpdm-supply = <&pm8953_l13>;
+
+	status = "okay";
+};
+
+/*
+ * 触摸屏：Synaptics，i2c_3 0x20，中断 gpio17、复位 gpio16。
+ * （potter 是中断 65 / 复位 64，R9s 不同，见 4.19 的
+ *   oppo-msm8953/msm8953-mtp.dtsi 与 msm8953-pinctrl.dtsi:387）
+ *
+ * 注意：4.19 原厂驱动是 synaptics-s3320 私有驱动，mainline 这边只能
+ * 先挂通用 rmi4。S3320 是否走标准 RMI4 协议需要真机确认；若不兼容，
+ * 触摸会是这台机器上第一个要补 vendor 驱动的地方。
+ */
+&i2c_3 {
+	status = "okay";
+
+	/*
+	 * 触摸屏：Synaptics（16027 是 S3320，16 引脚 reset / 17 引脚 irq）。
+	 *
+	 * 4.19 vendor 驱动是私有的 synaptics-s3320，mainline 这边只能挂通用
+	 * rmi4。S3320 是否走标准 RMI4 协议需要真机确认 —— 这是第一个
+	 * 上机时要看的点。
+	 *
+	 * 供电（来自 4.19 oppo-msm8953/msm8953-mtp.dtsi 的 s3320 节点）：
+	 *   synaptics,enable1v8-gpio = <&tlmm 134>   1.8V IO 使能
+	 *   synaptics,enable2v8-gpio = <&tlmm 132>   2.8V 模拟使能
+	 * 这两脚在 mainline 没有对应绑定，用 fixed-regulator + gpio 表达，
+	 * 见下面 touch_1v8 / touch_2v8。
+	 */
+	touchscreen@20 {
+		reg = <0x20>;
+		compatible = "syna,rmi4-i2c";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <17 IRQ_TYPE_EDGE_FALLING>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&ts_reset &ts_int>;
+
+		vdd-supply = <&touch_2v8>;
+		vio-supply = <&touch_1v8>;
+
+		syna,reset-delay-ms = <200>;
+		syna,startup-delay-ms = <500>;
+	};
+};
+
+&pm8953_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+/*
+ * PMI8950 WLED：**不启用**。
+ *
+ * R9s/R9sk 的实际背光是独立的 TI LM3697（i2c_2 0x36，见下面的节点），
+ * 两个面板驱动（panel-oppo-ea8064.c / panel-oppo-jdi-r63452.c）都
+ * 不引用 WLED backlight —— 它们的亮度是写死在面板初始化序列的
+ * 0x51/0x53 命令里，不导出 backlight 设备。
+ *
+ * 所以开这个只会白白 probe 一个没有 consumer 的 WLED 设备，
+ * 还会去申请 PMI8950 的 WLED 寄存器和 iommu 资源。
+ * 4.19 分支的 R9s/MTP 设备树里也完全没有 wled 相关配置（grep 为 0）。
+ *
+ * 参数本身是对的（照抄 motorola-potter，同 PMIC/同 3 串），
+ * 保留在这里是为了将来如果要用 PMI8950 的 WLED 做背光时能快速启用。
+ */
+&pmi8950_wled {
+	qcom,current-limit-microamp = <25000>;
+	qcom,num-strings = <3>;
+	qcom,external-pfet;
+	qcom,cabc;
+
+	status = "disabled";
+};
+
+&rpm_requests {
+	regulators {
+		compatible = "qcom,rpm-pm8953-regulators";
+		vdd_s1-supply = <&vph_pwr>;
+		vdd_s2-supply = <&vph_pwr>;
+		vdd_s3-supply = <&vph_pwr>;
+		vdd_s4-supply = <&vph_pwr>;
+		vdd_s5-supply = <&vph_pwr>;
+		vdd_s6-supply = <&vph_pwr>;
+		vdd_s7-supply = <&vph_pwr>;
+		vdd_l1-supply = <&pm8953_s3>;
+		vdd_l2_l3-supply = <&pm8953_s3>;
+		vdd_l4_l5_l6_l7_l16_l19-supply = <&pm8953_s4>;
+		vdd_l8_l11_l12_l13_l14_l15-supply = <&vph_pwr>;
+		vdd_l9_l10_l17_l18_l22-supply = <&vph_pwr>;
+
+		pm8953_s1: s1 {
+			regulator-min-microvolt = <863000>;
+			regulator-max-microvolt = <1152000>;
+		};
+
+		pm8953_s3: s3 {
+			regulator-min-microvolt = <1224000>;
+			regulator-max-microvolt = <1224000>;
+		};
+
+		pm8953_s4: s4 {
+			regulator-min-microvolt = <1896000>;
+			regulator-max-microvolt = <2048000>;
+		};
+
+		pm8953_l1: l1 {
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1100000>;
+		};
+
+		pm8953_l2: l2 {
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1000000>;
+		};
+
+		pm8953_l3: l3 {
+			regulator-min-microvolt = <925000>;
+			regulator-max-microvolt = <925000>;
+			regulator-allow-set-load;
+		};
+
+		pm8953_l5: l5 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8953_l6: l6 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
+		};
+
+		pm8953_l7: l7 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1900000>;
+		};
+
+		pm8953_l8: l8 {
+			regulator-min-microvolt = <2900000>;
+			regulator-max-microvolt = <2900000>;
+		};
+
+		pm8953_l9: l9 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
+		pm8953_l10: l10 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8953_l11: l11 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <3000000>;
+		};
+
+		pm8953_l12: l12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <3000000>;
+		};
+
+		pm8953_l13: l13 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3125000>;
+		};
+
+		pm8953_l15: l15 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8953_l16: l16 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8953_l17: l17 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <3000000>;
+		};
+
+		pm8953_l19: l19 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1350000>;
+		};
+
+		pm8953_l22: l22 {
+			regulator-always-on;
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2850000>;
+		};
+
+		pm8953_l23: l23 {
+			regulator-min-microvolt = <975000>;
+			regulator-max-microvolt = <1225000>;
+		};
+	};
+};
+
+/* eMMC */
+&sdhc_1 {
+	vmmc-supply = <&pm8953_l8>;
+	vqmmc-supply = <&pm8953_l5>;
+
+	status = "okay";
+};
+
+/*
+ * SD 卡槽。
+ * 卡检测用 GPIO 133（与 potter 相同；4.19 的 R9s 也是这个脚，
+ * 另外还有一个 sdcard_vdd_enable 电源使能脚，但 mainline 的
+ * sdhci-msm 没有对应属性，暂不处理 —— SD 卡是否真能识别需要真机验证）。
+ */
+&sdhc_2 {
+	vmmc-supply = <&pm8953_l11>;
+	vqmmc-supply = <&pm8953_l12>;
+
+	cd-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sdc2_clk_on &sdc2_cmd_on &sdc2_data_on &sdc2_cd_off>;
+	pinctrl-1 = <&sdc2_clk_off &sdc2_cmd_off &sdc2_data_off &sdc2_cd_off>;
+
+	status = "okay";
+};
+
+&tlmm {
+	/*
+	 * 保留引脚：这几个被 bootloader / TZ 占着，Linux 不能碰。
+	 * 具体范围沿用 potter，R9s 上如果出现 gpio 申请失败再逐条核对。
+	 */
+	gpio-reserved-ranges = <1 2>, <96 4>, <111 1>, <126 1>;
+
+	/* 触摸屏复位脚 gpio16（4.19: msm8953-pinctrl.dtsi 的 ts_reset_active） */
+	ts_reset: ts-reset-state {
+		pins = "gpio16";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	/* 触摸屏中断脚 gpio17（4.19: ts_int_active） */
+	ts_int: ts-int-state {
+		pins = "gpio17";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+};
+
+&usb3 {
+	status = "okay";
+};
+
+&usb3_dwc3 {
+	/delete-property/ usb-role-switch;
+	dr_mode = "peripheral";
+};
+
+/*
+ * 显示链路：MDSS + MDP5 + DSI0 + 面板。
+ *
+ * msm8953.dtsi 里这些节点都是现成的（mdss/mdp/mdss_dsi0/mdss_dsi0_phy，
+ * DSI 控制器 compatible 是 qcom,msm8953-dsi-ctrl），主线 drm/msm 的
+ * MDP5 + DSI 驱动可以直接用。
+ */
+&mdss {
+	status = "okay";
+};
+
+&mdp {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	status = "okay";
+
+	/*
+	 * DSI 控制器供电 —— 必须接真实调节器，不能用 dummy。
+	 *
+	 * 参数来自本仓库 4.19 的 msm8953-mdss.dtsi：
+	 *     vdda-supply = <&pm8953_s3>;   (1.225 V)
+	 *     vcca-supply = <&pm8953_l3>;   (0.925 V, PHY 用)
+	 *
+	 * 上游 6.12 的 msm8953.dtsi 这两个都没接（真空白），
+	 * 所以驱动拿到 dummy regulator —— **PHY/PLL 实际没上电**。
+	 *
+	 * 真机症状（dmesg 实测）：
+	 *   msm_dsi_phy 1a94400.phy: supply vcca not found, using dummy regulator
+	 *   ...
+	 *   pclk0_clk_src: rcg didn't update its configuration.
+	 *   [drm:adreno...] 之后 DSI 上电失败 -> 面板写失败 -> 黑屏
+	 *
+	 * 因为 RCG（byte0_clk_src / pclk0_clk_src）的父时钟是 DSI PHY 的
+	 * PLL，PLL 没供电就锁不住，RCG 的 CMD_UPDATE 位永远不清零，
+	 * update_config() 等 500us 后 WARN + 返回 -EBUSY，
+	 * dsi_link_clk_set_rate_6g() 失败 -> msm_dsi_host_power_on() 失败。
+	 *
+	 * vddio 用 l6（1.8 V，本板已 regulator-always-on）。
+	 */
+	vdda-supply = <&pm8953_s3>;
+	vddio-supply = <&pm8953_l6>;
+
+	/*
+	 * 具体面板节点放在各机型 dts 里（r9s 是 EA8064，r9sk 是 R63452），
+	 * 因为它们 compatile 不同。
+	 */
+};
+
+/*
+ * DSI PHY 必须显式打开。
+ *
+ * msm8953.dtsi 里 phy@1a94400 默认是 status = "disabled"，
+ * 而 mdss_dsi0 的 phys = <&mdss_dsi0_phy> 指向它。
+ *
+ * 后果链（很隐蔽，因为节点仍在 dtb 里、CI 的 compatible 自检照样通过）：
+ *   1. of_platform_device_create_pdata() 对 status="disabled" 的节点直接返回
+ *      NULL → DSI PHY 的 platform_device 根本不存在
+ *   2. dsi_get_phy() 里 of_find_device_by_node() 拿到 NULL
+ *      → 返回 -EPROBE_DEFER
+ *   3. dsi_dev_probe() 只放行 -ENODEV，-EPROBE_DEFER 原样返回
+ *      → msm_dsi 永远 probe 不上
+ *   4. mdp5 的 component master 等不到 DSI → 整个 DRM 不 probe
+ *      → **屏幕永远不亮**（且本分支已移除 simpledrm，没有兜底）
+ *
+ * 所以这里必须打开。
+ */
+/*
+ * 音量下键（gpio86）的 pinctrl。
+ *
+ * msm8953.dtsi 的 gpio_key_default 只覆盖 gpio85，gpio86 没有配置，
+ * 所以这里补一份。参数与 gpio85 保持一致（drive 2mA / pull-up）。
+ */
+&tlmm {
+	gpio_key_down_default: gpio-key-down-default-state {
+		pins = "gpio86";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+
+	/*
+	 * DSI PHY 的 PLL 供电。4.19 真机接 pm8953_l3（0.925 V）。
+	 *
+	 * 缺了它 PHY 用的就是 dummy regulator，PLL 不工作，
+	 * 于是 byte/pixel 两个 RCG 的 update_config() 全部超时
+	 * （日志里的 "pclk0_clk_src: rcg didn't update its configuration"），
+	 * DSI 上电失败、屏幕黑掉。
+	 */
+	vcca-supply = <&pm8953_l3>;
+};
+
+/*
+ * 背光：TI LM3697 @ i2c_2 0x36，enable GPIO 46
+ *
+ * 参数来自本仓库 4.19 的 oppo-msm8953/16027/msm8953-mtp.dtsi：
+ *     lm3697@36 {
+ *         ti,enable-gpio = <&tlmm 46 0x00>;
+ *         lcd_bl { led-sources = <2>; max-current-milliamp = <18>;
+ *                  initial-brightness = <1024>; };
+ *     };
+ *
+ * 换算到主线 leds-lm3697 绑定：
+ *   · 主线的 enable 属性名是 enable-gpios（devm_gpiod_get(dev, "enable")）
+ *   · 主线的子节点用 reg 表示 control bank（只能是 0/1，对应 CONTROL_A/B），
+ *     而 vendor 的 led-sources=<2> 才是"用第 3 路灯串"的意思 ——
+ *     两者含义不同，别把 2 写进 reg，否则 probe 直接报 "reg property is invalid"
+ *   · vled-supply 不写也行：devm_regulator_get() 拿不到 supply 时
+ *     会退化成 dummy regulator
+ *
+ * default-trigger 用 "default-on"：bring-up 阶段没有 Android 用户态去设
+ * 亮度，用这个触发器可以在内核启动时就把背光点亮（最亮），
+ * 好让"屏到底亮没亮"这件事可观测。
+ * 将来接 Android 时改成 led-backlight 桥接（CONFIG_BACKLIGHT_LED），
+ * 由 HAL 通过 /sys/class/backlight 控制。
+ */
+&i2c_2 {
+	status = "okay";
+
+	led-controller@36 {
+		compatible = "ti,lm3697";
+		reg = <0x36>;
+
+		enable-gpios = <&tlmm 46 GPIO_ACTIVE_HIGH>;
+
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		backlight_led: led@0 {
+			reg = <0>;
+			led-sources = <2>;
+			max-current-milliamp = <18>;
+			label = "backlight";
+			function = LED_FUNCTION_BACKLIGHT;
+			default-trigger = "default-on";
+		};
+	};
+};
+
+/*
+ * ---- 音频 ----
+ *
+ * ACK 6.12 的上游 QDSP6 栈是完整的：msm8953.dtsi 里 LPASS remoteproc
+ * （compatible qcom,msm8953-adsp-pil，驱动在 qcom_q6v5_pas.c 里有这个
+ * compatible）+ apr-v2 总线 + q6core/q6afe/q6asm/q6adm 全部现成。
+ * 只需要：
+ *   1) 把 lpass 打开（默认 disabled）
+ *   2) 新建一个 sound 节点，由 msm8953-oppo-sndcard.c 解析
+ *
+ * R9s 的外放链路 [vendor]：QUATERNARY_MI2S_RX -> TFA98XX (i2c_8 0x36)
+ * 耳机：AK4376 (i2c 0x10)
+ *
+ * FIXME(unverified)：TFA98XX / AK4376 的 mainline 驱动还没接入，
+ * 所以下面只描述了 CPU 侧的 dai link。codec 一旦接上，
+ * 在 sound 节点里补对应的 codec 子节点即可，machine driver 不用改。
+ */
+&lpass {
+	status = "okay";
+};
+
+/ {
+	/*
+	 * 声卡节点。所有 dai link 都写在这里，machine driver 通过
+	 * qcom_snd_parse_of() 自动解析 —— 加/改链路不需要动 C 代码。
+	 *
+	 * 目前只挂了 QUATERNARY_MI2S_RX（外放）。codec 侧还没接入，
+	 * 所以 link 里暂时用 dummy codec；等 TFA98XX/AK4376 驱动进来后
+	 * 把 codec 子节点换成真实 codec。
+	 */
+	sound: sound {
+		compatible = "oppo,msm8953-sndcard";
+		model = "OPPO R9s";
+
+		/* 外放：QUATERNARY MI2S -> TFA98XX */
+		quaternary-mi2s-rx-dai-link {
+			link-name = "Quaternary MI2S RX";
+			status = "okay";
+
+			cpu {
+				sound-dai = <&q6afedai QUATERNARY_MI2S_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			/*
+			 * codec 节点刻意留空：soc-core.c 的
+			 * snd_soc_fill_dummy_dai() 会在 num_codecs==0 时
+			 * 自动填 snd_soc_dummy_dlc。
+			 * 等 TFA98XX / AK4376 驱动接入后，在这里补
+			 *   codec { sound-dai = <&tfa98xx>; };
+			 * machine driver 不用改。
+			 */
+			codec {
+			};
+		};
+
+		/*
+		 * 耳机：PRIMARY MI2S -> AK4376。
+		 * AK4376 是 DAC + 耳机放大器，直接接在 MI2S 上。
+		 */
+		primary-mi2s-rx-dai-link {
+			link-name = "Primary MI2S RX";
+			status = "okay";
+
+			cpu {
+				sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6routing>;
+			};
+
+			codec {
+				sound-dai = <&ak4376>;
+			};
+		};
+	};
+};
+
+/*
+ * AK4376 挂 i2c_8（BLSP2 QUP4）。
+ * msm8953.dtsi 里 i2c_8 默认 disabled。
+ */
+&i2c_8 {
+	status = "okay";
+
+	/*
+	 * 耳机 DAC：AK4376 @ i2c_8 0x10（BLSP2 QUP4）
+	 *
+	 * 注意：**必须是 i2c_8 的子节点**，不能挂在根节点下。
+	 * 挂根节点的话：
+	 *   · ak4376_i2c_probe() 永远不会被调用（i2c 驱动只 probe 总线上的
+	 *     子节点），声卡的 sound-dai = <&ak4376> 拿不到 component
+	 *     → snd_soc_register_card() 返回 -EPROBE_DEFER → 整张声卡注册失败
+	 *   · 而且根节点 #address-cells/#size-cells 是 <2>/<2>，
+	 *     reg = <0x10> 只有 1 个 cell，dtc 会报 reg_format 长度不匹配
+	 *
+	 * 参数取自 4.19 的 oppo-msm8953/msm8953-mtp.dtsi:178：
+	 *   ak4376,pdn-gpio = <&tlmm 28>
+	 *   enable-gpio    = <&tlmm 62>
+	 */
+	ak4376: audio-codec@10 {
+		compatible = "akm,ak4376";
+		reg = <0x10>;
+
+		ak4376,pdn-gpio = <&tlmm 28 GPIO_ACTIVE_LOW>;
+		enable-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>;
+
+		#sound-dai-cells = <0>;
+	};
+};
+
+/*
+ * ---- OPPO 电池计 / VOOC 快充 ----
+ *
+ * 重要：R9s **不用** PMI8950 内部的 qpnp-fg 电量计，而是外挂 TI BQ27541
+ * （i2c_5 0x55），快充由 STM8S 单片机（i2c_5 0x26）经 VOOC 协议控制。
+ * 依据：4.19 的 oppo-msm8953/msm8953-mtp.dtsi:153-172。
+ *
+ * 所以 pmi8950.dtsi 里的 qpnp_fg 只作为兜底（部分批次可能启用），
+ * 真正的 SOC 由 bq27541 提供。
+ */
+&i2c_5 {
+	status = "okay";
+
+	bq27541_battery: bq27541-battery@55 {
+		status = "okay";
+		compatible = "oppo,bq27541-battery";
+		reg = <0x55>;
+		qcom,modify-soc-smooth;
+	};
+
+	stm8s_vooc: stm8s-vooc@26 {
+		status = "okay";
+		compatible = "oppo,stm8s-vooc";
+		reg = <0x26>;
+
+		switch-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>,
+			       <&tlmm 9  GPIO_ACTIVE_HIGH>;
+		reset-gpios  = <&tlmm 94 GPIO_ACTIVE_HIGH>;
+		clock-gpios  = <&tlmm 89 GPIO_ACTIVE_HIGH>;
+		data-gpios   = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+/*
+ * GPU 节点直接写在 msm8953.dtsi 里，走**上游 DRM adreno** 路径：
+ * compatible "qcom,adreno-506.0" + 标准 operating-points-v2 /
+ * power-domains / iommus，status 已经是 okay，这里不需要 &gpu 覆盖。
+ *
+ * （曾经写过 KGSL 的 "qcom,kgsl-3d0" + qcom,gpu-pwrlevels 那套，已废弃。）
+ */
