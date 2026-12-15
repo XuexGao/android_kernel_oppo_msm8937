@@ -145,10 +145,35 @@
 		 ramoops: ramoops@b0000000 {
 			compatible = "ramoops";
 			reg = <0x0 0xb0000000 0x0 0x800000>;
-			console-size = <0x400000>;
+			/*
+			 * 各段大小必须与 4.9 分支（TWRP 跑的那个内核）**完全一致**。
+			 *
+			 * ramoops 的区内顺序固定为 dmesg → console → pmsg → ftrace，
+			 * 每段大小取自各自内核的 DTS。同一个 8 MiB 物理区，在不同
+			 * 内核眼里的槽位划分因此不同：
+			 *
+			 *   本分支旧配置: record 3MiB / console 4MiB / pmsg 1MiB
+			 *                 → dump_mem_sz = 8-4-1 = 3MiB
+			 *                 → 槽数 = 3MiB/3MiB = 1 → **只有 dmesg-ramoops-0**
+			 *
+			 *   4.9 (TWRP):  record 2MiB / console 2MiB / pmsg 2MiB
+			 *                 → dump_mem_sz = 8-2-2 = 4MiB
+			 *                 → 槽数 = 4MiB/2MiB = 2 → dmesg-ramoops-0 和 -1
+			 *
+			 * 后果（实测踩到）：我们按旧配置往 0xb0000000 写日志，
+			 * 进 TWRP 后 4.9 按它自己的 2MiB 槽位去读，读到的边界和
+			 * 压缩流长度都对不上 —— 拿到的 dmesg 是错位的、甚至解压失败
+			 * （"too many length or distance symbols"），而且槽号也错
+			 * （我们看到的是 4.9 自己的历史记录，不是本内核的）。
+			 *
+			 * 所以这里对齐 4.9：record/console/pmsg 各 2MiB，
+			 * dump_mem_sz = 4MiB → 2 个 2MiB 的 dmesg 槽。
+			 * 这样无论哪个内核写的，另一个都能按相同边界正确读出。
+			 */
+			console-size = <0x200000>;
 			ftrace-size = <0>;
-			record-size = <0x300000>;
-			pmsg-size = <0x100000>;
+			record-size = <0x200000>;
+			pmsg-size = <0x200000>;
 			ecc-size = <0>;
 			no-map;
 			/*
