@@ -36,6 +36,11 @@ on:
           - gki_defconfig
           - defconfig
           - msm8953-oppo_defconfig
+      diag:
+        description: '诊断内核（挂死自动转 panic + initcall_debug，只为抓日志）'
+        required: false
+        type: boolean
+        default: false
       publish_release:
         description: '是否发布到 GitHub Releases'
         required: false
@@ -121,7 +126,23 @@ jobs:
           fi
           echo "CFG=${CFG}" >> "$GITHUB_ENV"
 
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- "$CFG"
+          # ---- 诊断内核 ----
+          # 这台设备没有串口，ramoops 是唯一日志通道，而 record 区只在
+          # panic/oops 时写入。挂死时什么都不写 → 表现为黑屏 + /sys/fs/pstore 全空。
+          # oppo-diag.config 把各种挂死都转成 panic，并开 initcall_debug。
+          FRAG_ARGS=()
+          if [ "${{ inputs.diag }}" = "true" ]; then
+            if [ ! -f "arch/arm64/configs/oppo-diag.config" ]; then
+              echo "::error::diag 模式需要 arch/arm64/configs/oppo-diag.config"
+              exit 1
+            fi
+            FRAG_ARGS=(oppo-diag.config)
+            echo "=== 诊断模式：合并 oppo-diag.config ==="
+          fi
+
+          # kbuild 支持把多个 config 文件一次交给 make：
+          # 主 defconfig 在前，片段在后（片段里的值优先）。
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- "$CFG" "${FRAG_ARGS[@]}"
 
           # ---- 必须关掉 CONFIG_HEADERS_INSTALL ----
           #
@@ -242,6 +263,29 @@ jobs:
           echo "=== 内嵌 .config 可提取（IKCONFIG）==="
           grep -E '^CONFIG_IKCONFIG' .config || true
 
+          if [ "${{ inputs.diag }}" = "true" ]; then
+            echo "=== 诊断内核自检：挂死必须能转成 panic ==="
+            fail=0
+            for pair in "CONFIG_PANIC_ON_OOPS=y" \
+                        "CONFIG_DETECT_HUNG_TASK=y" \
+                        "CONFIG_BOOTPARAM_HUNG_TASK_PANIC=1" \
+                        "CONFIG_SOFTLOCKUP_DETECTOR=y" \
+                        "CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=1" \
+                        "CONFIG_HARDLOCKUP_DETECTOR=y" \
+                        "CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y" \
+                        "CONFIG_OPPO_DIAG_PANIC=y" \
+                        "CONFIG_CMDLINE_EXTEND=y"; do
+              grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
+            done
+            grep -qE '^CONFIG_CMDLINE=".*initcall_debug' .config \
+              && echo "  OK   CMDLINE 含 initcall_debug" \
+              || { echo "  MISS CMDLINE 含 initcall_debug"; fail=1; }
+            grep -qE '^CONFIG_CMDLINE=".*oppo_diag_panic\.seconds=' .config \
+              && echo "  OK   CMDLINE 含 oppo_diag_panic.seconds" \
+              || { echo "  MISS CMDLINE 含 oppo_diag_panic.seconds"; fail=1; }
+            [ "$fail" = 0 ] || { echo "::error::诊断项未生效"; exit 1; }
+          fi
+
       - name: 准备产物（只放 OPPO 机型）
         run: |
           set -euo pipefail
@@ -290,7 +334,9 @@ jobs:
           KREL="$(cat /tmp/krel.txt)"
           DATE="$(date +'%Y%m%d')"
           AK_KERNEL_STRING="${KREL} (XuexGao@localhost)" \
-            ci/mkflashable.sh out "r9s-android-7.3-${KREL}-${DATE}.zip"
+            SUF=""
+          [ "${{ inputs.diag }}" = "true" ] && SUF="-diag"
+          ci/mkflashable.sh out "r9s-android-7.3${SUF}-${KREL}-${DATE}.zip"
 
       - name: 上传构建产物（Artifact）
         uses: actions/upload-artifact@v4
@@ -300,7 +346,7 @@ jobs:
           # 不再单独上传散落的 dtb —— 之前产物里混进了 400+ 个 ACK 自带的
           # 小米/摩托罗拉等机型 dtb，全是无关文件。
           path: |
-            out/r9s-android-7.3-*.zip
+            out/r9s-android-7.3*.zip
             out/meta.env
             build.log
           if-no-files-found: error

@@ -78,3 +78,20 @@ config OPPO_DEVICE_INFO
 	  Provides register_device_proc() —— oppo_bq27541 等驱动会调用它，
 	  不开的话链接期报 undefined reference。
 	  procfs 接口：/proc/devinfo/{mainboard,prjVersion,pcbVersion,...}
+
+config OPPO_DIAG_PANIC
+	bool "OPPO bring-up: force panic N seconds after boot"
+	depends on MACH_OPPO
+	default n
+	help
+	  Bring-up 诊断用。开启后可通过内核 cmdline
+	      oppo_diag_panic.seconds=45
+	  让内核在启动 N 秒后主动 panic，从而把整段 dmesg 写进
+	  pstore/ramoops 的 record 区。
+
+	  存在的理由：这台设备没有串口、tty0 无输出，ramoops 是唯一的
+	  日志通道，而 record 区只在 panic/oops 时写入。内核"正常启动但
+	  黑屏"或"挂死"时不会有任何转储，进了 TWRP 又会被 TWRP 自己的
+	  4.9 内核覆盖 console 区 —— 结果就是黑屏且日志全空，无从定位。
+
+	  这是诊断工具，日常内核不要开。
