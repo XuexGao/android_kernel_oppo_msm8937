@@ -58,6 +58,17 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    env:
+      # ---- ccache：让第二次及以后的构建快很多 ----
+      # 内核编译有 ~3000 个目标文件，全量约 30 分钟。
+      # 打开 ccache 后，只重编改动的文件，通常能压到 5~10 分钟。
+      CCACHE_COMPRESS: '1'
+      CCACHE_COMPRESSLEVEL: '6'
+      # 源码路径在 runner 上是固定的，但为保险仍放开目录名参与哈希
+      CCACHE_NOHASHDIR: '1'
+      # 时间宏不参与哈希：KBUILD_BUILD_TIMESTAMP 每次都变，不放开会全部 miss
+      CCACHE_SLOPPINESS: 'time_macros,include_file_mtime,include_file_ctime'
+      CCACHE_MAXSIZE: '3G'
     steps:
       - name: 检出源码
         uses: actions/checkout@v4
@@ -88,12 +99,15 @@ jobs:
       - name: CCache 缓存
         uses: hendrikmuhs/ccache-action@v1.2
         with:
+          # key 精确到 defconfig：不同 config 的目标文件不能混用，
+          # 否则编译器参数不同会让 ccache 命中率虚高但结果不可靠。
           key: kernel73-${{ inputs.defconfig || 'gki_defconfig' }}-${{ github.ref_name }}
           restore-keys: |
             kernel73-${{ inputs.defconfig || 'gki_defconfig' }}-${{ github.ref_name }}-
             kernel73-${{ inputs.defconfig || 'gki_defconfig' }}-
             kernel73-
-          max-size: 2G
+          # 3G：全量对象约 1.5~2G，留出余量后第二次构建基本能全命中
+          max-size: 3G
 
       - name: 配置内核
         run: |
@@ -145,12 +159,25 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- \
             -j"$(nproc)" Image.gz 2>&1 | tee -a build.log
 
+          # Image.gz-dtb：Image.gz + 本机型两个 dtb 的拼接体。
+          # 必须排在 dtbs 之后（Makefile 里 CAF_DTB_OBJS 依赖它），
+          # 且只认 msm8953-oppo-{r9s,r9sk}.dtb —— 若用 find 全树拼
+          # 会把 400+ 个其它厂商的 dtb 一起塞进去。
+          make ARCH=arm64 \
+            CC="ccache aarch64-linux-gnu-gcc" \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            Image.gz-dtb 2>&1 | tee -a build.log
+
           echo "::group::CCache 统计"
           ccache -s || true
           echo "::endgroup::"
 
           test -f arch/arm64/boot/Image.gz || {
             echo "::error::未产出 Image.gz"
+            exit 1
+          }
+          test -f arch/arm64/boot/Image.gz-dtb || {
+            echo "::error::未产出 Image.gz-dtb"
             exit 1
           }
 
@@ -179,16 +206,43 @@ jobs:
             echo "::warning::未在 Image 中找到版本串（可能是压缩/分段原因）"
           fi
 
-          echo "=== 设备树产物（MSM8953 平台是否编出）==="
-          ls arch/arm64/boot/dts/qcom/ 2>/dev/null | grep -E 'msm8953|msm8937' | head -10 || true
-          N=$(ls arch/arm64/boot/dts/qcom/*.dtb 2>/dev/null | wc -l)
-          echo "DTB 总数 = ${N}"
-          test "$N" -gt 0 || { echo "::error::没有任何 DTB 产出"; exit 1; }
+          echo "=== OPPO 设备树产物 ==="
+          # 只关心这两个机型；其余 400+ 个 dtb 是 ACK 带进 来的其它
+          # 厂商机型（小米 / 摩托罗拉 / 其它高通平台），不会进刷机包。
+          for d in msm8953-oppo-r9s.dtb msm8953-oppo-r9sk.dtb; do
+            F="arch/arm64/boot/dts/qcom/$d"
+            if [ -f "$F" ]; then
+              echo "  OK   $d ($(stat -c %s "$F") bytes)"
+            else
+              echo "::error::缺少 $F"
+              exit 1
+            fi
+          done
+
+          echo "=== 其他 MSM8953/8937 DTB（仅列出，不进包）==="
+          ls arch/arm64/boot/dts/qcom/ 2>/dev/null | grep -E '^msm8953-|^msm8937-' | grep -v '^msm8953-oppo' || true
+
+          echo "=== Image.gz-dtb 自检（只应含 2 个 dtb）==="
+          python3 - <<'PYDTB'
+          import sys
+          data = open("arch/arm64/boot/Image.gz-dtb", "rb").read()
+          assert data[:3] == b"\x1f\x8b\x08", "Image.gz-dtb 开头不是 gzip 流"
+          cnt = 0
+          pos = 0
+          while True:
+              pos = data.find(b"\xd0\x0d\xfe\xed", pos)
+              if pos < 0:
+                  break
+              cnt += 1
+              pos += 4
+          print(f"  Image.gz-dtb 内含 {cnt} 个 dtb")
+          assert cnt == 2, f"期望正好 2 个 dtb，实际 {cnt}"
+          PYDTB
 
           echo "=== 内嵌 .config 可提取（IKCONFIG）==="
           grep -E '^CONFIG_IKCONFIG' .config || true
 
-      - name: 打包产物
+      - name: 准备产物（只放 OPPO 机型）
         run: |
           set -euo pipefail
           KREL="$(cat /tmp/krel.txt)"
@@ -197,36 +251,57 @@ jobs:
 
           mkdir -p out
           cp arch/arm64/boot/Image.gz out/Image.gz
+          cp arch/arm64/boot/Image.gz-dtb out/Image.gz-dtb
           gzip -dc arch/arm64/boot/Image.gz > out/Image
 
-          # 只取 MSM8953/MSM8937 相关 dtb，避免把几百个无关平台打进去
-          for dtb in arch/arm64/boot/dts/qcom/msm8953-*.dtb \
-                     arch/arm64/boot/dts/qcom/msm8937-*.dtb; do
-            [ -f "$dtb" ] && cp "$dtb" out/ || true
+          # 只放这两个机型 —— 其它 400+ 个 dtb 全是 ACK 里的
+          # 小米/摩托罗拉等其它厂商机型，跟 OPPO 无关，不进包。
+          for dtb in msm8953-oppo-r9s.dtb msm8953-oppo-r9sk.dtb; do
+            cp "arch/arm64/boot/dts/qcom/$dtb" out/
+            # 用 dtc 反编译取 msm-id / board-id，写进 ids 文本供刷机时重建 QCDT。
+            DTXT="$(mktemp)"
+            dtc -I dtb -O dts "arch/arm64/boot/dts/qcom/$dtb" 2>/dev/null > "$DTXT"
+            MSM_ID="$(grep -m1 'qcom,msm-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | head -1)"
+            BRD_ID="$(grep -m1 'qcom,board-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | tail -1)"
+            rm -f "$DTXT"
+            echo "$dtb $((MSM_ID)) $((BRD_ID))" >> out/msm8953-oppo-dtb-ids.txt
           done
+          cat out/msm8953-oppo-dtb-ids.txt
 
-          cat > out/meta.env <<EOF
-          KERNEL_RELEASE=${KREL}
-          BASE=ACK android18-7.3
-          CONFIG=${CFG}
-          COMMIT=$(git rev-parse --short HEAD)
-          BUILD_DATE=${DATE}
-          EOF
+          {
+            echo "KERNEL_RELEASE=${KREL}"
+            echo "BASE=ACK android18-7.3"
+            echo "CONFIG=${CFG}"
+            echo "COMMIT=$(git rev-parse --short HEAD)"
+            echo "BUILD_DATE=${DATE}"
+          } > out/meta.env
 
           echo "=== out/ ==="
           ls -la out/
+          # 最后确认 out/ 里没有任何非 OPPO 的 dtb
+          ls out/*.dtb | grep -v 'msm8953-oppo-' && {
+            echo "::error::out/ 里混入了非 OPPO dtb"
+            exit 1
+          } || echo "  OK   out/ 只有 OPPO 的 2 个 dtb"
 
-          ZIP="v73_ack_${CFG%.*}_${DATE}.zip"
-          (cd out && zip -r9 "../${ZIP}" .)
-          echo "已打包 $ZIP"
-          echo "ZIP=${ZIP}" >> "$GITHUB_ENV"
+      - name: 打包 AnyKernel3 刷机包
+        run: |
+          set -euo pipefail
+          KREL="$(cat /tmp/krel.txt)"
+          DATE="$(date +'%Y%m%d')"
+          AK_KERNEL_STRING="${KREL} (XuexGao@localhost)" \
+            ci/mkflashable.sh out "r9s-android-7.3-${KREL}-${DATE}.zip"
 
       - name: 上传构建产物（Artifact）
         uses: actions/upload-artifact@v4
         with:
-          name: out-7.3-ack
+          name: out-7.3-oppo
+          # 只上传 AK3 刷机包本身（里面已经含 Image.gz-dtb 与两个机型 dtb），
+          # 不再单独上传散落的 dtb —— 之前产物里混进了 400+ 个 ACK 自带的
+          # 小米/摩托罗拉等机型 dtb，全是无关文件。
           path: |
-            ${{ env.ZIP }}
+            out/r9s-android-7.3-*.zip
+            out/meta.env
             build.log
           if-no-files-found: error
           retention-days: 30
