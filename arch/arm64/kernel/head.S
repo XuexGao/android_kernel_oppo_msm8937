@@ -63,20 +63,22 @@
 	/*
 	 * Image load offset from start of RAM, little-endian.
 	 *
-	 * mainline 从 v4.2 起把这里硬编码成 0（"位置无关，bootloader 自己
-	 * 决定加载地址"）。但 CAF 的 ABL/lk 不是这么工作的：它读这个字段，
-	 * 把内核装到「RAM 起始 + text_offset」，4.9/4.19 的 CAF 内核这里是
-	 * 0x80000（512KB）。
+	 * 保持 mainline 的 0。曾按 6.12 分支的做法改成 0x80000（理由是
+	 * "CAF 的 ABL 读这个字段把内核装在 RAM+text_offset"），实测在本机
+	 * **反而更糟**：
+	 *   · text_offset = 0   → 内核能起来（实测跑到 0.24s，有完整 pstore 日志）
+	 *   · text_offset = 0x80000 → 开机卡在一屏 logo 不动，连日志都没有
 	 *
-	 * 填 0 时 ABL 会把内核装在某个非 2MiB 对齐的地址上，arm64 启动早期
-	 * 就会报（本机 pstore 日志里出现过这条）：
-	 *   [Firmware Bug]: Kernel image misaligned at boot, please fix your bootloader!
-	 * 判定见 arch/arm64/kernel/setup.c:  (u64)_text % MIN_KIMG_ALIGN
+	 * 0x80000 = 512KB，不是 2MiB 对齐的（MIN_KIMG_ALIGN）。ABL 若按它
+	 * 加载，内核就会落在非 2MiB 边界上，早期 relocation 走不出去。
+	 * 而填 0（"位置无关，bootloader 自己决定"）时 ABL 用的是 boot.img
+	 * header 里的 kernel_offset，反而对齐正常 —— 这也是本机 4.9/4.19
+	 * 的 boot.img 能正常起的原因：它们的 kernel_offset 本来就在 header 里。
 	 *
-	 * 写回 0x80000 与 CAF 约定对齐（6.12 分支同样改动，真机验证有效）。
-	 * 这个值只影响 bootloader 的加载决策，不改变内核自身虚拟地址布局。
+	 * 那条 "Kernel image misaligned at boot" 警告只是 warning，不是致命的，
+	 * 不要为了消警告去改这个值。
 	 */
-	.quad	0x80000				// Image load offset from start of RAM, little-endian
+	.quad	0				// Image load offset from start of RAM, little-endian
 	le64sym	_kernel_size_le			// Effective size of kernel image, little-endian
 	le64sym	_kernel_flags_le		// Informative flags, little-endian
 	.quad	0				// reserved

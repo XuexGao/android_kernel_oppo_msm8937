@@ -54,4 +54,10 @@ static int __init oppo_diag_panic_init(void)
 	pr_info("oppo_diag_panic: armed, will panic in %u s\n", seconds);
 	return 0;
 }
-late_initcall(oppo_diag_panic_init);
+/*
+ * 用 subsys_initcall 而不是 late_initcall：initcall 阶段挂死是最常见的情形，
+ * 若等到 late_initcall 才装定时器，前面挂住就永远不会 panic（也就永远没有
+ * ramoops 转储）。subsys_initcall 时 jiffies/定时器已可用，而 ramoops 自己
+ * 是 postcore_initcall（更早），所以 panic 时一定能把 log_buf 写进 record 区。
+ */
+subsys_initcall(oppo_diag_panic_init);
