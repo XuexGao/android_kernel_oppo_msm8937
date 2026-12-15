@@ -41,6 +41,11 @@ on:
         required: false
         type: boolean
         default: false
+      screen:
+        description: '屏幕控制台诊断（关 MDSS，simplefb+fbcon 把日志画在屏幕上）'
+        required: false
+        type: boolean
+        default: false
       publish_release:
         description: '是否发布到 GitHub Releases'
         required: false
@@ -131,7 +136,14 @@ jobs:
           # panic/oops 时写入。挂死时什么都不写 → 表现为黑屏 + /sys/fs/pstore 全空。
           # oppo-diag.config 把各种挂死都转成 panic，并开 initcall_debug。
           FRAG_ARGS=()
-          if [ "${{ inputs.diag }}" = "true" ]; then
+          if [ "${{ inputs.screen }}" = "true" ]; then
+            if [ ! -f "arch/arm64/configs/oppo-screen.config" ]; then
+              echo "::error::screen 模式需要 arch/arm64/configs/oppo-screen.config"
+              exit 1
+            fi
+            FRAG_ARGS=(oppo-screen.config)
+            echo "=== 屏幕控制台模式：合并 oppo-screen.config ==="
+          elif [ "${{ inputs.diag }}" = "true" ]; then
             if [ ! -f "arch/arm64/configs/oppo-diag.config" ]; then
               echo "::error::diag 模式需要 arch/arm64/configs/oppo-diag.config"
               exit 1
@@ -263,6 +275,25 @@ jobs:
           echo "=== 内嵌 .config 可提取（IKCONFIG）==="
           grep -E '^CONFIG_IKCONFIG' .config || true
 
+          if [ "${{ inputs.screen }}" = "true" ]; then
+            echo "=== 屏幕控制台自检 ==="
+            fail=0
+            for pair in "CONFIG_VT=y" \
+                        "CONFIG_VT_CONSOLE=y" \
+                        "CONFIG_FB=y" \
+                        "CONFIG_FB_SIMPLE=y" \
+                        "CONFIG_FRAMEBUFFER_CONSOLE=y" \
+                        "CONFIG_OPPO_DIAG_PANIC=y" \
+                        "CONFIG_CMDLINE_EXTEND=y"; do
+              grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
+            done
+            grep -qE '^# CONFIG_DRM_MSM is not set' .config \
+              && echo "  OK   DRM_MSM 已关闭" || { echo "  MISS DRM_MSM 已关闭"; fail=1; }
+            grep -qE '^CONFIG_CMDLINE=".*console=tty0' .config \
+              && echo "  OK   CMDLINE 含 console=tty0" || { echo "  MISS CMDLINE 含 console=tty0"; fail=1; }
+            [ "$fail" = 0 ] || { echo "::error::屏幕控制台项未生效"; exit 1; }
+          fi
+
           if [ "${{ inputs.diag }}" = "true" ]; then
             echo "=== 诊断内核自检：挂死必须能转成 panic ==="
             fail=0
@@ -336,6 +367,7 @@ jobs:
           AK_KERNEL_STRING="${KREL} (XuexGao@localhost)" \
             SUF=""
           [ "${{ inputs.diag }}" = "true" ] && SUF="-diag"
+          [ "${{ inputs.screen }}" = "true" ] && SUF="-screen"
           ci/mkflashable.sh out "r9s-android-7.3${SUF}-${KREL}-${DATE}.zip"
 
       - name: 上传构建产物（Artifact）

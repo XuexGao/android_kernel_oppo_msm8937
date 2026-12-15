@@ -38,6 +38,47 @@
 		ranges;
 
 		/*
+		 * 诊断用：bootloader 留下的连续 framebuffer。
+		 *
+		 * 只有 CONFIG_FB_SIMPLE=y 且 DRM_MSM 关闭时才会被 simplefb 绑定成
+		 * fbcon（-diag 构建就是这套配置），从而把内核 printk 直接画在屏幕上
+		 * —— 这台设备没有串口，又没有能活过 TWRP 的日志通道，屏幕是唯一
+		 * 不可被覆盖的观察窗口。
+		 *
+		 * 正常构建里 FB_SIMPLE 是关的、DRM_SIMPLEDRM 只是 =m（不随包安装），
+		 * 所以这个节点是惰性的，不会和 MDSS 抢屏。
+		 */
+		framebuffer@90001000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0x90001000 0x0 (1080 * 1920 * 3)>;
+
+			width = <1080>;
+			height = <1920>;
+			stride = <(1080 * 3)>;
+			format = "r8g8b8";
+
+			/*
+			 * 必须声明显示链路用到的时钟与电源域。
+			 * simplefb 自己会 clk_prepare_enable() 这些时钟并持有，
+			 * 但前提是节点里写了 clocks —— 否则 clk_disable_unused
+			 * 在 late_initcall 阶段会把 bootloader 打开的 MDSS 时钟
+			 * 全部关掉，屏幕直接黑，fbcon 也就不用谈了。
+			 *
+			 * 宏来自 include/dt-bindings/clock/qcom,gcc-msm8953.h
+			 * （MDSS_GDSC 也在同一个头里）。
+			 */
+			power-domains = <&gcc MDSS_GDSC>;
+
+			clocks = <&gcc GCC_MDSS_AHB_CLK>,
+				 <&gcc GCC_MDSS_AXI_CLK>,
+				 <&gcc GCC_MDSS_VSYNC_CLK>,
+				 <&gcc GCC_MDSS_MDP_CLK>,
+				 <&gcc GCC_MDSS_BYTE0_CLK>,
+				 <&gcc GCC_MDSS_PCLK0_CLK>,
+				 <&gcc GCC_MDSS_ESC0_CLK>;
+		};
+
+		/*
 		 * 原来这里是 simple-framebuffer（simpledrm 直接映射 bootloader
 		 * 留下的连续 framebuffer）。现在改成真正的 MDSS/DSI 链路：
 		 * 面板由 oppo,r63452-cmd / oppo,ea8064-cmd 两个 DRM panel 驱动接管。
