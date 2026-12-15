@@ -60,7 +60,23 @@
 	 */
 	efi_signature_nop			// special NOP to identity as PE/COFF executable
 	b	primary_entry			// branch to kernel start, magic
-	.quad	0				// Image load offset from start of RAM, little-endian
+	/*
+	 * Image load offset from start of RAM, little-endian.
+	 *
+	 * mainline 从 v4.2 起把这里硬编码成 0（"位置无关，bootloader 自己
+	 * 决定加载地址"）。但 CAF 的 ABL/lk 不是这么工作的：它读这个字段，
+	 * 把内核装到「RAM 起始 + text_offset」，4.9/4.19 的 CAF 内核这里是
+	 * 0x80000（512KB）。
+	 *
+	 * 填 0 时 ABL 会把内核装在某个非 2MiB 对齐的地址上，arm64 启动早期
+	 * 就会报（本机 pstore 日志里出现过这条）：
+	 *   [Firmware Bug]: Kernel image misaligned at boot, please fix your bootloader!
+	 * 判定见 arch/arm64/kernel/setup.c:  (u64)_text % MIN_KIMG_ALIGN
+	 *
+	 * 写回 0x80000 与 CAF 约定对齐（6.12 分支同样改动，真机验证有效）。
+	 * 这个值只影响 bootloader 的加载决策，不改变内核自身虚拟地址布局。
+	 */
+	.quad	0x80000				// Image load offset from start of RAM, little-endian
 	le64sym	_kernel_size_le			// Effective size of kernel image, little-endian
 	le64sym	_kernel_flags_le		// Informative flags, little-endian
 	.quad	0				// reserved
