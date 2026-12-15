@@ -608,7 +608,37 @@ static int msm_gpio_get_direction(struct gpio_chip *chip, unsigned int offset)
 
 	g = &pctrl->soc->groups[offset];
 
-	val = msm_readl_ctl(pctrl, g);
+	/*
+	 * 诊断（临时）：只在 offset<2 打一次，确认映射地址与 ctl_reg。
+	 * 这些 pr_info 会进 pstore（ramoops 已工作）。
+	 */
+	if (offset < 2)
+		pr_info("pinctrl-diag: offset=%u ngpio=%u tile=%u ctl_reg=0x%x "
+			"regs[0]=%px phys_base[0]=0x%llx\n",
+			offset, chip->ngpio, g->tile, g->ctl_reg,
+			pctrl->regs[g->tile],
+			(unsigned long long)pctrl->phys_base[g->tile]);
+
+	/*
+	 * 不读硬件。
+	 *
+	 * 原因：gpiochip_add_data_with_key() 会对每个 GPIO 调这个函数，
+	 * 而那一刻 TLMM 还不可访问 —— 实测触发
+	 *   Internal error: synchronous external abort
+	 *   pc : msm_gpio_get_direction+0x44
+	 * 本机 pstore 日志（dmesg-ramoops-0）里就是这么炸的：
+	 *   Internal error: synchronous external abort: 0000000096000210
+	 *   pc : msm_gpio_get_direction+0x44/0x7c
+	 *   调用链 msm_pinctrl_probe -> devm_gpiochip_add_data -> ...
+	 * （访问地址推算落在 qseecom nomap 保留区里，读它必然 external abort。）
+	 *
+	 * 4.9 的 CAF 模板干脆没有 .get_direction，注册阶段完全不碰硬件。
+	 * gpiolib 对没有该回调的 chip 用 !direction_input 兜底，
+	 * 这里等价地返回 IN（多数 pin 复位后默认就是输入/高阻）。
+	 *
+	 * TODO: 等 TLMM 的 clock/regulator 依赖理顺后，再恢复读寄存器。
+	 */
+	val = 0;
 
 	return val & BIT(g->oe_bit) ? GPIO_LINE_DIRECTION_OUT :
 				      GPIO_LINE_DIRECTION_IN;

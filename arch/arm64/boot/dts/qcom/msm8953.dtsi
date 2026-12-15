@@ -455,7 +455,22 @@
 		};
 	};
 
-	soc: soc@0 {
+	/*
+	 * 节点名必须是 soc，不能是 soc@0。
+	 *
+	 * sysfs 里的 platform 设备路径直接取自 DT 节点名，
+	 * soc@0 会生成 /sys/devices/platform/soc@0/...，
+	 * 而 bootloader 传的 cmdline 是：
+	 *     androidboot.boot_devices=soc/7824900.sdhci
+	 *
+	 * Android init/ueventd 按这个名字拼
+	 *     /dev/block/platform/soc/7824900.sdhci/by-name/<分区>
+	 * 内核实际在 soc@0 下 → 路径对不上 → 不建 by-name 链接 →
+	 *   "Failed to mount required partitions early" → abort 重启。
+	 *
+	 * 4.9 CAF 的节点名就是 `soc {`，这里对齐。
+	 */
+	soc: soc {
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges = <0 0 0 0xffffffff>;
@@ -1563,7 +1578,20 @@
 			};
 		};
 
-		sdhc_1: mmc@7824900 {
+		/*
+		 * 节点名必须是 sdhci@ 而不是 mmc@。
+		 *
+		 * sysfs 设备名直接取 DT 节点名（去 unit address），
+		 * mmc@7824900 会注册成 /sys/devices/platform/soc/7824900.mmc。
+		 *
+		 * 但 cmdline 是 androidboot.boot_devices=soc/7824900.sdhci，
+		 * Android ueventd 按这个名字找 sysfs 节点、创建
+		 *     /dev/block/platform/soc/7824900.sdhci/by-name/<分区>
+		 * 找不到就不建 → init 挂 /system 失败 → 重启。
+		 *
+		 * 4.9 CAF 的节点名就是 sdhci@7824900，这里对齐。
+		 */
+		sdhc_1: sdhci@7824900 {
 			compatible = "qcom,msm8953-sdhci", "qcom,sdhci-msm-v4";
 
 			reg = <0x07824900 0x500>, <0x07824000 0x800>;
@@ -1640,7 +1668,8 @@
 			};
 		};
 
-		sdhc_2: mmc@7864900 {
+		/* 同上：节点名对齐 CAF 的 sdhci@，否则 by-name 链接不生成。 */
+		sdhc_2: sdhci@7864900 {
 			compatible = "qcom,msm8953-sdhci", "qcom,sdhci-msm-v4";
 
 			reg = <0x07864900 0x500>, <0x07864000 0x800>;
