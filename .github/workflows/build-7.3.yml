@@ -498,17 +498,29 @@ jobs:
             cp "arch/arm64/boot/dts/qcom/$dtb" out/
             # 用 dtc 反编译取 msm-id / board-id，写进 ids 文本供刷机时重建 QCDT。
             #
-            # 注意 msm-id 是 <platform variant> 两个 cell，board-id 是
+            # msm-id 是 <platform variant> 两个 cell，board-id 是
             # <type board qc> 三个 cell：
-            #   R9s  <293 0>      <8 0 16017>
-            #   A57  <313 0>      <8 0 16061>
-            # 所以 msm-id 取第一个数、board-id 取最后一个数。
+            #   R9s  <293 0>      <8 0 16017 qc=0>
+            #   A57  <313 0>      <8 0 16061 qc=0>
+            #
+            # ids 文件每行五个字段：<dtb> <msm_id> <type> <board> <qc>
+            # 刷机时三个 board-id cell 必须全部对上才替换 dt —— 只比 board 号
+            # 会在 <0x10 0 16061>（板型不同）或 <8 1 16061>（变体不同）这类
+            # 板上误选，那两种板拿到本机型设备树只会黑屏。
             DTXT="$(mktemp)"
             dtc -I dtb -O dts "arch/arm64/boot/dts/qcom/$dtb" 2>/dev/null > "$DTXT"
-            MSM_ID="$(grep -m1 'qcom,msm-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | head -1)"
-            BRD_ID="$(grep -m1 'qcom,board-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | tail -1)"
+            MSM_ID="$(grep -m1 'qcom,msm-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | sed -n 1p)"
+            # board-id 的三个 cell
+            BRD_TYPE="$(grep -m1 'qcom,board-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | sed -n 1p)"
+            BRD_BOARD="$(grep -m1 'qcom,board-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | sed -n 2p)"
+            BRD_QC="$(grep -m1 'qcom,board-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | sed -n 3p)"
             rm -f "$DTXT"
-            echo "$dtb $((MSM_ID)) $((BRD_ID))" >> "out/${DTB_IDS}"
+            if [ -z "$MSM_ID" ] || [ -z "$BRD_TYPE" ] || [ -z "$BRD_BOARD" ]; then
+              echo "::error::$dtb 里取不到 msm-id / board-id，无法生成刷机映射"
+              exit 1
+            fi
+            [ -n "$BRD_QC" ] || BRD_QC=0x0
+            echo "$dtb $((MSM_ID)) $((BRD_TYPE)) $((BRD_BOARD)) $((BRD_QC))" >> "out/${DTB_IDS}"
           done
           cat "out/${DTB_IDS}"
 

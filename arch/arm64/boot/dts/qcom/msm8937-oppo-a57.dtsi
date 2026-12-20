@@ -247,17 +247,23 @@
  * A57 的 USB 是 ChipIdea HS 控制器 + 28nm femtophy（qcom,ci-hdrc +
  * qcom,usb-hs-28nm-femtophy），与 R9s 的 dwc3 + QUSB2 完全不同。
  *
- * ⚠ 28nm femtophy 驱动（drivers/phy/qualcomm/phy-qcom-usb-hs-28nm.c）
- *   用 devm_regulator_bulk_get() 取 **三个必需** 的 supply：
- *       vdd       (0.9~1.2V, 数字)      -> pm8937_l2  (1.2V)
- *       vdda1p8   (1.8V, 模拟)          -> pm8937_l7  (1.8V)
- *       vdda3p3   (3.3V, 模拟)          -> pm8937_l13 (3.075V)
- *   devm_regulator_bulk_get() 不是 _optional，少写一个 probe 直接失败
- *   （-ENODEV），USB 就不工作 —— 表现是插电脑既没有 adb 也没有 fastboot。
- *   4.9 的 vendor 节点（usb@78db000）写的就是这三条轨：
- *       hsusb_vdd_dig-supply = <&pm8937_l2>;
- *       HSUSB_1p8-supply     = <&pm8937_l7>;
- *       HSUSB_3p3-supply     = <&pm8937_l13>;
+ * ⚠ 28nm femtophy 驱动（drivers/phy/qualcomm/phy-qcom-usb-hs-28nm.c:344-350）
+ *   用 devm_regulator_bulk_get() 取 **三个必需** 的 supply（不是 _optional，
+ *   少一个 probe 直接 -ENODEV，USB 完全不工作 —— 插电脑既没 adb 也没
+ *   fastboot，出问题只能拔电池）：
+ *       vdd       (0.9~1.2V, 数字)  -> pm8937_l2  (1.2V)
+ *       vdda1p8   (1.8V, 模拟)      -> pm8937_l7  (1.8V)
+ *       vdda3p3   (3.1~3.3V, 模拟)  -> pm8937_l13 (3.075V)
+ *
+ *   这三个 supply 名（vdd / vdda1p8 / vdda3p3）是 mainline 驱动的要求，
+ *   vendor 4.9 那一套叫 hsusb_vdd_dig / HSUSB_1p8 / HSUSB_3p3，且挂在
+ *   qcom,hsusb-otg 复合节点上（驱动是 drivers/usb/... 的老 OTG 栈）。
+ *   能对应上的依据是电压与用途：
+ *     l2  1.2V  = 数字核心（vendor 的 hsusb_vdd_dig）
+ *     l7  1.8V  = 模拟 1.8V（vendor 的 HSUSB_1p8）
+ *     l13 3.075V = 模拟 3.3V 档（vendor 的 HSUSB_3p3）
+ *   这是按电压/用途推定，不是从 vendor 文件逐字抄的 —— 真机上如果
+ *   USB 起不来，优先用 dmesg 里的 regulator 报错核对这三条。
  *
  *   另外驱动还要 reset "phy"/"por" 与 clock ref/ahb/sleep，
  *   mainline 的 msm8937.dtsi 已经给全了，不需要覆盖。
@@ -323,7 +329,14 @@
  * 不接就是 -ENODEV -> PHY probe 失败 -> DSI 起不来 -> 黑屏。
  *
  * 4.9 的 msm8937-mdss.dtsi 里 vddio 走 pm8937_l6（1.8V），与触摸 IO 同轨。
- * （vdda/vcca 是 msm8953 那套 28nm-hpm PHY 才有的，8937 的 LP PHY 不需要。）
+ *
+ * 上面 &mdss_dsi0 里的 vdda-supply / vddio-supply 是写给 **DSI host** 的：
+ * 8937 的 host 版本会匹配到一张不带 regulator 表的通用 cfg
+ * （drivers/gpu/drm/msm/dsi/dsi_cfg.c 里没有 8937 专属条目，
+ *  dsi_cfg_handlers[] 里 6G V1_3 系列复用的是 msm8916/msm8994 的配置），
+ * 那条路径不会调 devm_regulator_bulk_get，所以这两条属性目前是**惰性**的，
+ * 留着只是为了和 4.9 的 msm8937-mdss.dtsi 语义对齐、以及将来上游补
+ * 8937 专属 cfg 时不用再改 DTS。真正决定 PHY 能不能起来的是下面这条 vddio。
  */
 &mdss_dsi0_phy {
 	vddio-supply = <&pm8937_l6>;

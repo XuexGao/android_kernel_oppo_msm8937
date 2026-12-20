@@ -139,36 +139,46 @@ cat > ak3-oppo-replace-dt.sh <<'AKDT'
 # ⚠ 不要在这里用 `tr -d '\0'`：board-id 是 "3 个大端 32 位 cell"，
 # 每个 cell 的高位字节本来就是 00，删掉 NUL 会把编码拍扁。
 #   原始字节 <8 0 16061> = 00 00 00 08 | 00 00 00 00 | 00 00 3e bd
-#   删 NUL 后 -> "083ebd"（12 个十六进制字符），和下面的 8 位模式永远对不上
-#   保留全部字节 -> "00000008000000000000 3ebd"（24 个），末 8 位即 board 号
-# od 只是把每个字节渲染成两位十六进制，NUL 变成 "00"，所以这里只需去掉空白。
+#   删 NUL 后 -> "083ebd"（12 个十六进制字符），无法按 cell 解析
+#   保留全部字节 -> "000000080000000000003ebd"（24 个）
+# od 只是把每个字节渲染成两位十六进制，NUL 变成 "00"，所以只需去掉空白。
 AK_BOARD_ID="$(cat /proc/device-tree/qcom,board-id 2>/dev/null | od -An -tx1 | tr -d ' \n')"
-# 按 ids 文件选机型：每行 "dtb文件名 msm_id board_id"（十进制）。
-# board-id 在 DT 里是 3 个大端 cell：<8 board qc>，所以设备上 od 出来的
-# 十六进制串里，最后 8 位就是 board 号；把它与 ids 文件里的第三列比对。
+
+# 把 3 个 cell 拆出来。必须严格是 3 个 cell（24 个十六进制字符），
+# 否则说明这台设备的 board-id 不是 <type board qc> 形式，不做替换。
+AK_BID_TYPE=""
+AK_BID_BOARD=""
+AK_BID_QC=""
+if [ "${#AK_BOARD_ID}" = "24" ]; then
+  AK_BID_TYPE="$((0x${AK_BOARD_ID:0:8}))"
+  AK_BID_BOARD="$((0x${AK_BOARD_ID:8:8}))"
+  AK_BID_QC="$((0x${AK_BOARD_ID:16:8}))"
+fi
+
+# 按 ids 文件选机型：每行 "dtb msm_id type board qc"（十进制）。
+# type / board / qc 三个 cell **全部**对上才选 —— 只比 board 号会在
+# <0x10 0 16061>（板型不同）或 <8 1 16061>（变体不同）这类板上误选，
+# 那两种板拿到本机型的设备树只会黑屏。
 AK_DTB_IDS_FILE="@@DTB_IDS@@"
 AK_DTB_NAME=""
-if [ -f "$AK_DTB_IDS_FILE" ]; then
-  while read -r ak_d ak_mid ak_bid; do
+if [ -f "$AK_DTB_IDS_FILE" ] && [ -n "$AK_BID_BOARD" ]; then
+  while read -r ak_d ak_mid ak_type ak_bid ak_qc; do
     [ -n "$ak_d" ] || continue
-    ak_hx="$(printf '%08x' "$ak_bid" 2>/dev/null)" || continue
-    case "$AK_BOARD_ID" in
-      *"$ak_hx") AK_DTB_NAME="$ak_d"; break ;;
-    esac
+    [ -n "$ak_qc" ] || ak_qc=0
+    if [ "$AK_BID_TYPE" = "$ak_type" ] && \
+       [ "$AK_BID_BOARD" = "$ak_bid" ] && \
+       [ "$AK_BID_QC" = "$ak_qc" ]; then
+      AK_DTB_NAME="$ak_d"; break
+    fi
   done < "$AK_DTB_IDS_FILE"
-  # 板号不在表里时退回表的第一项。
-  # 注意：旧版硬编码表的兜底是 r9sk，这里退化成"表的第一项"（R9s 包里是 r9s），
-  # 语义并不严格相同 —— 但两张表都只服务同一家族，且下面会 ui_print 出实际
-  # 选中的 dtb，刷机日志里能直接看到，不存在静默选错的可能。
-  [ -n "$AK_DTB_NAME" ] || AK_DTB_NAME="$(awk 'NR==1{print $1}' "$AK_DTB_IDS_FILE")"
 fi
 if [ -z "$AK_DTB_NAME" ]; then
-  # ids 文件缺失或为空：不能静默跳过替换，否则包"刷成功"但设备树还是原厂的，
-  # 表现是机型对不上、屏幕不亮，而且完全没有提示。
-  ui_print "  !! 找不到 $AK_DTB_IDS_FILE 或其中没有本机 board-id 的条目"
-  ui_print "  !! 将保留原厂 dt（机型/屏幕可能不对），请检查打包日志"
+  # 不做"取第一条"的猜测：板子对不上时宁可保留原厂 dt 并说清楚，
+  # 也不要塞一个别的机型的设备树（那会静默变成黑屏）。
+  ui_print "  !! board-id 未匹配到本包里的机型（type=${AK_BID_TYPE:-?} board=${AK_BID_BOARD:-?} qc=${AK_BID_QC:-?}）"
+  ui_print "  !! 将保留原厂 dt；请确认下载的是本机型的包"
 fi
-ui_print "  board-id=${AK_BOARD_ID:-unknown} -> $AK_DTB_NAME"
+ui_print "  board-id=${AK_BOARD_ID:-unknown} -> ${AK_DTB_NAME:-<none>}"
 
 if [ -f "$AK_DTB_NAME" ] && [ -d "$SPLITIMG" ]; then
   # 判断原厂 dt 的格式（SPLITIMG/dt 由 split_boot 生成）
