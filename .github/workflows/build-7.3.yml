@@ -51,16 +51,6 @@ on:
         required: false
         type: boolean
         default: false
-      publish_release:
-        description: '是否发布到 GitHub Releases'
-        required: false
-        type: boolean
-        default: false
-  push:
-    branches:
-      - 7.3-test
-    paths:
-      - '.github/workflows/build-7.3.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -430,40 +420,6 @@ jobs:
             build.log
           if-no-files-found: error
           retention-days: 30
-
-      # ---- 发布到 GitHub Releases ----
-      # 为什么要这个：Actions artifact 走 Azure blob 存储下载，在很多网络环境
-      # 下极慢甚至超时；而 Release 附件走 github.com/.../releases/download/
-      # 这条路径，可以被 gh-proxy.com 这类镜像直接代理，下载很稳。
-      - name: 发布到 GitHub Releases
-        if: inputs.publish_release == true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          KREL="$(cat /tmp/krel.txt)"
-          SUF=""
-          [ "${{ inputs.diag }}" = "true" ] && SUF="-diag"
-          [ "${{ inputs.screen }}" = "true" ] && SUF="-screen"
-          [ "${{ inputs.twrp }}" = "true" ] && SUF="-twrp"
-          TAG="7.3${SUF}-${KREL}"
-          ZIP="$(ls out/r9s-android-7.3*.zip)"
-          echo "TAG=${TAG}"
-          echo "ZIP=${ZIP}"
-
-          # 同名 tag 已存在时复用该 release，不重建
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "release $TAG 已存在，覆盖附件"
-          else
-            gh release create "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$TAG" \
-              --notes "自动构建：$(cat out/meta.env | tr '\n' ' ')"
-          fi
-          gh release upload "$TAG" "$ZIP" out/meta.env \
-            --repo "$GITHUB_REPOSITORY" --clobber
-          echo "下载地址（可用 gh-proxy 镜像）："
-          echo "https://gh-proxy.com/https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/$(basename "$ZIP")"
 
       - name: 失败时上传构建日志
         if: failure()
