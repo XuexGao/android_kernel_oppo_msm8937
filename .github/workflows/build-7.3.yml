@@ -316,20 +316,25 @@ jobs:
           # 所以这里逐项断言。R9s 与 A57 的平台层完全不同：
           #   R9s  MSM8953 -> MSM_GCC_8953 / PINCTRL_MSM8953
           #   A57  MSM8940 -> MSM_GCC_8917 / PINCTRL_MSM8917 / INTERCONNECT_QCOM_MSM8937
+          #
+          # 注意 -screen / -twrp 模式会**故意**关掉 DRM_MSM（compare 实验：
+          # 用 simplefb+fbcon 把日志画在屏幕上），那时 DRM 相关的断言必须跳过，
+          # 否则好好的诊断构建会被判失败。机型/平台类的断言在这些模式下照样要过。
+          DRM_EXPECT=y
+          if [ "${{ inputs.twrp }}" = "true" ] || [ "${{ inputs.screen }}" = "true" ]; then
+            DRM_EXPECT=n
+          fi
+          echo "DRM_EXPECT=${DRM_EXPECT}"
+
           if [ "${DEV}" = "a57" ]; then
             echo "=== A57 专项自检 ==="
             fail=0
+            # 与 DRM 无关、任何模式下都必须成立
             for pair in "CONFIG_MSM_GCC_8917=y" \
                         "CONFIG_PINCTRL_MSM8917=y" \
                         "CONFIG_INTERCONNECT_QCOM_MSM8937=y" \
                         "CONFIG_REGULATOR_QCOM_SMD_RPM=y" \
                         "CONFIG_QCOM_CLK_SMD_RPM=y" \
-                        "CONFIG_DRM_MSM=y" \
-                        "CONFIG_DRM_MSM_DSI=y" \
-                        "CONFIG_DRM_MSM_DSI_28NM_PHY=y" \
-                        "CONFIG_DRM_MSM_MDP5=y" \
-                        "CONFIG_DRM_PANEL_OPPO_A57_HX8394F=y" \
-                        "CONFIG_DRM_PANEL_OPPO_A57_NT35521S=y" \
                         "CONFIG_BACKLIGHT_LED=y" \
                         "CONFIG_MFD_TI_LMU=y" \
                         "CONFIG_LEDS_LM3697=y" \
@@ -347,18 +352,31 @@ jobs:
                         "CONFIG_DM_VERITY=y"; do
               grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
             done
-            # A57 用的 HX8394F/NT35521S 面板是 VIDEO 模式，
-            # 与 R9s 的 CMD 模式面板不同，这里只确认 DRM 面板框架在。
-            grep -qE '^CONFIG_DRM_PANEL=y' .config \
-              && echo "  OK   DRM_PANEL=y" || { echo "  MISS DRM_PANEL"; fail=1; }
+            # DRM 链路：正常构建必须全在；-screen/-twrp 必须全关
+            if [ "$DRM_EXPECT" = "y" ]; then
+              for pair in "CONFIG_DRM_MSM=y" \
+                          "CONFIG_DRM_MSM_DSI=y" \
+                          "CONFIG_DRM_MSM_DSI_28NM_PHY=y" \
+                          "CONFIG_DRM_MSM_MDP5=y" \
+                          "CONFIG_DRM_PANEL_OPPO_A57_HX8394F=y" \
+                          "CONFIG_DRM_PANEL_OPPO_A57_NT35521S=y"; do
+                grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
+              done
+              # A57 的 HX8394F/NT35521S 是 VIDEO 模式面板，与 R9s 的 CMD 面板不同，
+              # 这里只确认 DRM 面板框架本身在。
+              grep -qE '^CONFIG_DRM_PANEL=y' .config \
+                && echo "  OK   DRM_PANEL=y" || { echo "  MISS DRM_PANEL"; fail=1; }
+            else
+              grep -qE '^# CONFIG_DRM_MSM is not set' .config \
+                && echo "  OK   DRM_MSM 已关闭（-screen/-twrp）" \
+                || { echo "  MISS DRM_MSM 应关闭"; fail=1; }
+            fi
             [ "$fail" = 0 ] || { echo "::error::A57 专项项未生效"; exit 1; }
           else
             echo "=== R9s 专项自检 ==="
             fail=0
             for pair in "CONFIG_MSM_GCC_8953=y" \
                         "CONFIG_PINCTRL_MSM8953=y" \
-                        "CONFIG_DRM_PANEL_OPPO_EA8064=y" \
-                        "CONFIG_DRM_PANEL_JDI_R63452=y" \
                         "CONFIG_LEDS_LM3697=y" \
                         "CONFIG_MACH_OPPO_MSM8953=y" \
                         "CONFIG_MACH_16017=y" \
@@ -366,6 +384,16 @@ jobs:
                         "CONFIG_OPPO_DEVICE_INFO=y"; do
               grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
             done
+            if [ "$DRM_EXPECT" = "y" ]; then
+              for pair in "CONFIG_DRM_PANEL_OPPO_EA8064=y" \
+                          "CONFIG_DRM_PANEL_JDI_R63452=y"; do
+                grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
+              done
+            else
+              grep -qE '^# CONFIG_DRM_MSM is not set' .config \
+                && echo "  OK   DRM_MSM 已关闭（-screen/-twrp）" \
+                || { echo "  MISS DRM_MSM 应关闭"; fail=1; }
+            fi
             [ "$fail" = 0 ] || { echo "::error::R9s 专项项未生效"; exit 1; }
           fi
 
