@@ -503,10 +503,11 @@ jobs:
             #   R9s  <293 0>      <8 0 16017 qc=0>
             #   A57  <313 0>      <8 0 16061 qc=0>
             #
-            # ids 文件每行五个字段：<dtb> <msm_id> <type> <board> <qc>
-            # 刷机时三个 board-id cell 必须全部对上才替换 dt —— 只比 board 号
-            # 会在 <0x10 0 16061>（板型不同）或 <8 1 16061>（变体不同）这类
-            # 板上误选，那两种板拿到本机型设备树只会黑屏。
+            # ids 文件每行五个字段：<dtb> <msm_id> <c0> <c1> <c2>
+            # 即 board-id 的三个 cell 原样照抄（<8 0 16061> -> "8 0 16061"）。
+            # 刷机时三个 cell 必须全部相等才替换 dt —— 只比项目号会在
+            # <0x10 0 16061>（板型不同）或 <8 1 16061>（子类型不同）这类板上
+            # 误选，那两种板拿到本机型设备树只会黑屏。
             DTXT="$(mktemp)"
             dtc -I dtb -O dts "arch/arm64/boot/dts/qcom/$dtb" 2>/dev/null > "$DTXT"
             MSM_ID="$(grep -m1 'qcom,msm-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | sed -n 1p)"

@@ -144,30 +144,31 @@ cat > ak3-oppo-replace-dt.sh <<'AKDT'
 # od 只是把每个字节渲染成两位十六进制，NUL 变成 "00"，所以只需去掉空白。
 AK_BOARD_ID="$(cat /proc/device-tree/qcom,board-id 2>/dev/null | od -An -tx1 | tr -d ' \n')"
 
-# 把 3 个 cell 拆出来。必须严格是 3 个 cell（24 个十六进制字符），
-# 否则说明这台设备的 board-id 不是 <type board qc> 形式，不做替换。
-AK_BID_TYPE=""
-AK_BID_BOARD=""
-AK_BID_QC=""
+# 把 3 个 cell 拆出来。OPPO 这几台的布局是 <type, subtype, project>：
+#     A57  <8 0 16061>    R9s <8 0 16017>    R9sk <8 0 16027>
+# 也就是 cell0=8（板型）、cell1=0（子类型）、cell2=OPPO 项目号。
+# 必须严格 3 个 cell（24 个十六进制字符），否则不按这套规则替换。
+AK_BID_C0=""
+AK_BID_C1=""
+AK_BID_C2=""
 if [ "${#AK_BOARD_ID}" = "24" ]; then
-  AK_BID_TYPE="$((0x${AK_BOARD_ID:0:8}))"
-  AK_BID_BOARD="$((0x${AK_BOARD_ID:8:8}))"
-  AK_BID_QC="$((0x${AK_BOARD_ID:16:8}))"
+  AK_BID_C0="$((0x${AK_BOARD_ID:0:8}))"
+  AK_BID_C1="$((0x${AK_BOARD_ID:8:8}))"
+  AK_BID_C2="$((0x${AK_BOARD_ID:16:8}))"
 fi
 
-# 按 ids 文件选机型：每行 "dtb msm_id type board qc"（十进制）。
-# type / board / qc 三个 cell **全部**对上才选 —— 只比 board 号会在
-# <0x10 0 16061>（板型不同）或 <8 1 16061>（变体不同）这类板上误选，
+# 按 ids 文件选机型：每行 "dtb msm_id c0 c1 c2"（十进制）。
+# 三个 cell **全部**相等才选。只比最后一个数是不够的：
+# <0x10 0 16061>（板型不同）和 <8 1 16061>（子类型不同）的低位同样是 16061，
 # 那两种板拿到本机型的设备树只会黑屏。
 AK_DTB_IDS_FILE="@@DTB_IDS@@"
 AK_DTB_NAME=""
-if [ -f "$AK_DTB_IDS_FILE" ] && [ -n "$AK_BID_BOARD" ]; then
-  while read -r ak_d ak_mid ak_type ak_bid ak_qc; do
+if [ -f "$AK_DTB_IDS_FILE" ] && [ -n "$AK_BID_C2" ]; then
+  while read -r ak_d ak_mid ak_c0 ak_c1 ak_c2; do
     [ -n "$ak_d" ] || continue
-    [ -n "$ak_qc" ] || ak_qc=0
-    if [ "$AK_BID_TYPE" = "$ak_type" ] && \
-       [ "$AK_BID_BOARD" = "$ak_bid" ] && \
-       [ "$AK_BID_QC" = "$ak_qc" ]; then
+    if [ "$AK_BID_C0" = "$ak_c0" ] && \
+       [ "$AK_BID_C1" = "$ak_c1" ] && \
+       [ "$AK_BID_C2" = "$ak_c2" ]; then
       AK_DTB_NAME="$ak_d"; break
     fi
   done < "$AK_DTB_IDS_FILE"
@@ -175,7 +176,7 @@ fi
 if [ -z "$AK_DTB_NAME" ]; then
   # 不做"取第一条"的猜测：板子对不上时宁可保留原厂 dt 并说清楚，
   # 也不要塞一个别的机型的设备树（那会静默变成黑屏）。
-  ui_print "  !! board-id 未匹配到本包里的机型（type=${AK_BID_TYPE:-?} board=${AK_BID_BOARD:-?} qc=${AK_BID_QC:-?}）"
+  ui_print "  !! board-id 未匹配到本包里的机型（c0=${AK_BID_C0:-?} c1=${AK_BID_C1:-?} c2=${AK_BID_C2:-?}）"
   ui_print "  !! 将保留原厂 dt；请确认下载的是本机型的包"
 fi
 ui_print "  board-id=${AK_BOARD_ID:-unknown} -> ${AK_DTB_NAME:-<none>}"
