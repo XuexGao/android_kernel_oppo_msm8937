@@ -1133,6 +1133,8 @@ static int goodix_configure_dev(struct goodix_ts_data *ts)
 {
 	int error;
 	int i;
+	int keycodes_len;
+	u32 *keycodes;
 
 	ts->int_trigger_type = GOODIX_INT_TRIGGER;
 	ts->max_touch_num = GOODIX_MAX_CONTACTS;
@@ -1155,15 +1157,57 @@ static int goodix_configure_dev(struct goodix_ts_data *ts)
 	ts->input_dev->keycodesize = sizeof(ts->keymap[0]);
 	ts->input_dev->keycodemax = GOODIX_MAX_KEYS;
 
-	/* Capacitive Windows/Home button on some devices */
+	/*
+	 * Capacitive Windows/Home button on some devices.
+	 *
+	 * The default map below is what Windows-style icons expect, but panels
+	 * whose keys are wired as Android MENU/HOME/BACK (e.g. the OPPO A57,
+	 * which has three capacitive keys under the display) need their own
+	 * codes. Those boards describe the mapping with the standard
+	 * "linux,keycodes" property, which also lets the order match the bit
+	 * order the controller reports.
+	 */
+	keycodes_len = device_property_count_u32(&ts->client->dev,
+						 "linux,keycodes");
+	if (keycodes_len > GOODIX_MAX_KEYS) {
+		dev_warn(&ts->client->dev,
+			 "linux,keycodes has %d entries, only %d supported\n",
+			 keycodes_len, GOODIX_MAX_KEYS);
+		keycodes_len = GOODIX_MAX_KEYS;
+	}
+
+	keycodes = NULL;
+	if (keycodes_len > 0) {
+		keycodes = kcalloc(keycodes_len, sizeof(*keycodes), GFP_KERNEL);
+		if (!keycodes)
+			return -ENOMEM;
+
+		error = device_property_read_u32_array(&ts->client->dev,
+						       "linux,keycodes",
+						       keycodes, keycodes_len);
+		if (error) {
+			kfree(keycodes);
+			return error;
+		}
+	}
+
 	for (i = 0; i < GOODIX_MAX_KEYS; ++i) {
-		if (i == 0)
+		if (keycodes && i < keycodes_len)
+			ts->keymap[i] = keycodes[i];
+		else if (i == 0 && !keycodes)
 			ts->keymap[i] = KEY_LEFTMETA;
+		else if (keycodes)
+			/* board listed fewer keys than slots: leave unused */
+			ts->keymap[i] = KEY_RESERVED;
 		else
 			ts->keymap[i] = KEY_F1 + (i - 1);
 
-		input_set_capability(ts->input_dev, EV_KEY, ts->keymap[i]);
+		if (ts->keymap[i] != KEY_RESERVED)
+			input_set_capability(ts->input_dev, EV_KEY,
+					     ts->keymap[i]);
 	}
+
+	kfree(keycodes);
 
 	input_set_capability(ts->input_dev, EV_ABS, ABS_MT_POSITION_X);
 	input_set_capability(ts->input_dev, EV_ABS, ABS_MT_POSITION_Y);

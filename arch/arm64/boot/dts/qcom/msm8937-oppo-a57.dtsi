@@ -388,6 +388,23 @@
 
 		touchscreen-size-x = <720>;
 		touchscreen-size-y = <1280>;
+
+		/*
+		 * 屏幕下方的三个电容键（MENU / BACK / HOME）。
+		 *
+		 * 4.9 的 oppo-msm8937/msm8937-mtp.dtsi 用私有属性
+		 *   touchpanel,button-type = <2 0x07>;   (MENU|HOME|BACK)
+		 * 而 gt1x_oppo.c 的 goodix_get_keycode() 按位映射：
+		 *   bitmap & 0x01 -> BIT_MENU
+		 *   bitmap & 0x02 -> BIT_BACK
+		 *   bitmap & 0x04 -> BIT_HOME   （4.19 提交 9dd752bd4a 才补上）
+		 * 也就是说控制器上报的 bit 顺序是 MENU、BACK、HOME。
+		 *
+		 * mainline 的 goodix.c 默认把 7 个键位填成 KEY_LEFTMETA / KEY_F1..，
+		 * 报出来全是错的键值，Home 键在 Android 上完全不响应。这里用标准的
+		 * linux,keycodes 按同样的顺序声明，驱动会照抄到 keymap[]。
+		 */
+		linux,keycodes = <KEY_MENU KEY_BACK KEY_HOMEPAGE>;
 	};
 
 	/*
