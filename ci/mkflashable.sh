@@ -5,6 +5,7 @@
 #   ci/mkflashable.sh out/ [zip名]
 #
 # 前置：out/ 里要有 Image.gz-dtb（由 CI 的 make Image.gz-dtb 产出）。
+# 环境变量 AK3_BLOCK 可指定目标分区（默认 boot）；TWRP 内核用 recovery。
 #
 # ---------------------------------------------------------------------------
 # 关于 DTB：ABL **不读 kernel 尾部**，必须放进 boot.img 的 dt 区
@@ -101,8 +102,10 @@ done
 # do.systemless=0 ：不往 system 里塞东西。
 # kernel.string 用调用方传入的真实版本号（CI 里是 7.3.0-gxxxx）
 AK_KERNEL_STRING="${AK_KERNEL_STRING:-7.3.0 (XuexGao@localhost)}"
+# 目标分区：默认 boot（正常内核）；TWRP 内核要刷到 recovery（AK3_BLOCK 指定）
+AK3_BLOCK="${AK3_BLOCK:-/dev/block/bootdevice/by-name/boot}"
 sed -i "s|^kernel.string=.*|kernel.string=${AK_KERNEL_STRING}|" anykernel.sh
-sed -i 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' anykernel.sh
+sed -i "s|^BLOCK=.*|BLOCK=${AK3_BLOCK};|" anykernel.sh
 sed -i 's|^do.devicecheck=.*|do.devicecheck=0;|'  anykernel.sh
 sed -i 's|^do.modules=.*|do.modules=0;|'        anykernel.sh
 sed -i 's|^do.systemless=.*|do.systemless=0;|'  anykernel.sh
@@ -242,7 +245,7 @@ fi
 # 校验：sed 没匹配上时会**静默不改**，包里的 anykernel.sh 就用上游默认值。
 # 上游若改了默认分区名，会刷错分区 —— 这种错只有刷机后才暴露，
 # 所以这里必须显式确认改成功了。
-for pat in 'BLOCK=/dev/block/bootdevice/by-name/boot;' \
+for pat in "BLOCK=${AK3_BLOCK};" \
            'do.devicecheck=0;' 'do.modules=0;'; do
   grep -qF "$pat" anykernel.sh || {
     echo "ERROR: anykernel.sh 里没找到 '$pat'，sed 可能没匹配上" >&2

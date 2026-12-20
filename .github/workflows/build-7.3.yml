@@ -46,6 +46,11 @@ on:
         required: false
         type: boolean
         default: false
+      twrp:
+        description: 'TWRP 内核（不强制 panic；配合 TWRP ramdisk 重打包成 boot.img）'
+        required: false
+        type: boolean
+        default: false
       publish_release:
         description: '是否发布到 GitHub Releases'
         required: false
@@ -136,7 +141,14 @@ jobs:
           # panic/oops 时写入。挂死时什么都不写 → 表现为黑屏 + /sys/fs/pstore 全空。
           # oppo-diag.config 把各种挂死都转成 panic，并开 initcall_debug。
           FRAG_ARGS=()
-          if [ "${{ inputs.screen }}" = "true" ]; then
+          if [ "${{ inputs.twrp }}" = "true" ]; then
+            if [ ! -f "arch/arm64/configs/oppo-twrp.config" ]; then
+              echo "::error::twrp 模式需要 arch/arm64/configs/oppo-twrp.config"
+              exit 1
+            fi
+            FRAG_ARGS=(oppo-twrp.config)
+            echo "=== TWRP 模式：合并 oppo-twrp.config ==="
+          elif [ "${{ inputs.screen }}" = "true" ]; then
             if [ ! -f "arch/arm64/configs/oppo-screen.config" ]; then
               echo "::error::screen 模式需要 arch/arm64/configs/oppo-screen.config"
               exit 1
@@ -275,6 +287,36 @@ jobs:
           echo "=== 内嵌 .config 可提取（IKCONFIG）==="
           grep -E '^CONFIG_IKCONFIG' .config || true
 
+          if [ "${{ inputs.twrp }}" = "true" ]; then
+            echo "=== TWRP 内核自检 ==="
+            fail=0
+            for pair in "CONFIG_VT=y" \
+                        "CONFIG_VT_CONSOLE=y" \
+                        "CONFIG_FB=y" \
+                        "CONFIG_FB_SIMPLE=y" \
+                        "CONFIG_FRAMEBUFFER_CONSOLE=y" \
+                        "CONFIG_CMDLINE_EXTEND=y" \
+                        "CONFIG_USB_GADGET=y" \
+                        "CONFIG_USB_CONFIGFS_F_FS=y" \
+                        "CONFIG_USB_F_FS=y" \
+                        "CONFIG_ANDROID_USB_CONFIGFS_UEVENT=y" \
+                        "CONFIG_ANDROID_BINDERFS=y" \
+                        "CONFIG_MMC_SDHCI_MSM=y"; do
+              grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
+            done
+            grep -qE '^# CONFIG_DRM_MSM is not set' .config \
+              && echo "  OK   DRM_MSM 已关闭" || { echo "  MISS DRM_MSM 已关闭"; fail=1; }
+            grep -qE '^# CONFIG_OPPO_DIAG_PANIC is not set' .config \
+              && echo "  OK   OPPO_DIAG_PANIC 未开启（TWRP 不能被定时 panic 打死）" \
+              || { echo "  MISS OPPO_DIAG_PANIC 应为关闭"; fail=1; }
+            grep -qE '^CONFIG_CMDLINE=".*console=tty0' .config \
+              && echo "  OK   CMDLINE 含 console=tty0" || { echo "  MISS CMDLINE 含 console=tty0"; fail=1; }
+            grep -qE '^CONFIG_CMDLINE=".*oppo_diag_panic' .config \
+              && { echo "  MISS CMDLINE 不该含 oppo_diag_panic"; fail=1; } \
+              || echo "  OK   CMDLINE 不含 oppo_diag_panic"
+            [ "$fail" = 0 ] || { echo "::error::TWRP 内核项未生效"; exit 1; }
+          fi
+
           if [ "${{ inputs.screen }}" = "true" ]; then
             echo "=== 屏幕控制台自检 ==="
             fail=0
@@ -368,6 +410,11 @@ jobs:
             SUF=""
           [ "${{ inputs.diag }}" = "true" ] && SUF="-diag"
           [ "${{ inputs.screen }}" = "true" ] && SUF="-screen"
+          if [ "${{ inputs.twrp }}" = "true" ]; then
+            SUF="-twrp"
+            # TWRP 内核必须刷到 recovery 分区（保留 boot 分区原系统）
+            export AK3_BLOCK="/dev/block/bootdevice/by-name/recovery"
+          fi
           ci/mkflashable.sh out "r9s-android-7.3${SUF}-${KREL}-${DATE}.zip"
 
       - name: 上传构建产物（Artifact）
@@ -398,6 +445,7 @@ jobs:
           SUF=""
           [ "${{ inputs.diag }}" = "true" ] && SUF="-diag"
           [ "${{ inputs.screen }}" = "true" ] && SUF="-screen"
+          [ "${{ inputs.twrp }}" = "true" ] && SUF="-twrp"
           TAG="7.3${SUF}-${KREL}"
           ZIP="$(ls out/r9s-android-7.3*.zip)"
           echo "TAG=${TAG}"
