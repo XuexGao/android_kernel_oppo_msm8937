@@ -153,6 +153,12 @@ if [ -f "$AK_DTB_IDS_FILE" ]; then
   # 板号不在表里时退回表的第一项（与旧版 "*) -> r9sk" 的兜底语义一致）
   [ -n "$AK_DTB_NAME" ] || AK_DTB_NAME="$(awk 'NR==1{print $1}' "$AK_DTB_IDS_FILE")"
 fi
+if [ -z "$AK_DTB_NAME" ]; then
+  # ids 文件缺失或为空：不能静默跳过替换，否则包"刷成功"但设备树还是原厂的，
+  # 表现是机型对不上、屏幕不亮，而且完全没有提示。
+  ui_print "  !! 找不到 $AK_DTB_IDS_FILE 或其中没有本机 board-id 的条目"
+  ui_print "  !! 将保留原厂 dt（机型/屏幕可能不对），请检查打包日志"
+fi
 ui_print "  board-id=${AK_BOARD_ID:-unknown} -> $AK_DTB_NAME"
 
 if [ -f "$AK_DTB_NAME" ] && [ -d "$SPLITIMG" ]; then

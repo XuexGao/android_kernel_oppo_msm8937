@@ -1780,6 +1780,11 @@ CONFIG_F2FS_CHECK_FS=y
 #     屏幕永远不会亮（bring-up 阶段没有 init 去 modprobe）---
 CONFIG_DRM_MSM=y
 CONFIG_DRM_MSM_DSI=y
+# 8937 的 DSI PHY 是 28nm-8937（dsi_phy_28nm_8937_cfgs），不是 14nm。
+# 它在 Kconfig 里是 default y，但那只是缺省值 —— 任何人加一个
+# "# CONFIG_DRM_MSM_DSI_28NM_PHY is not set" 片段或改 default 就会悄悄
+# 丢掉，屏幕直接不亮。这里显式写死。
+CONFIG_DRM_MSM_DSI_28NM_PHY=y
 CONFIG_DRM_MSM_DSI_14NM_PHY=y
 CONFIG_DRM_MSM_MDP5=y
 CONFIG_DRM_FBDEV_EMULATION=y

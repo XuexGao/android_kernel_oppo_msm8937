@@ -13,10 +13,14 @@
  *   [6] payload length, followed by that many payload bytes
 	 * The payload always starts with the DCS command byte. Vendor type 0x05
 	 * (DCS short write, no parameter) is replayed with mipi_dsi_dcs_write();
-	 * everything else is replayed byte for byte with
-	 * mipi_dsi_dcs_write_buffer() so the controller sees the same long/short
-	 * packet it saw on 4.9. Byte values are kept exactly as in the vendor file
-	 * - do not "clean up" the page-select dance, the controller needs it.
+	 * the rest goes through mipi_dsi_dcs_write_buffer(), which itself picks
+	 * short-write / short-write-with-param / long-write from the payload
+	 * length. The DCS command and its parameters are therefore delivered
+	 * exactly as in the vendor stream; the only difference is that a handful
+	 * of 2-byte vendor "0x39" packets go out as SHORT_WRITE(+PARAM) instead
+	 * of LONG_WRITE, which the controller treats identically. Byte values are
+	 * kept exactly as in the vendor file - do not "clean up" the page-select
+	 * dance, the controller needs it.
  *
  * Timing from the same vendor node: hfront 148, hback 138, hpulse 12,
  * vfront 14, vback 15, vpulse 1 @ 60 Hz -> 80015 kHz pixel clock.
@@ -672,14 +676,30 @@ static int a57_nt35521s_probe(struct mipi_dsi_device *dsi)
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
-	/* The vendor rails are optional here so a board can wire only some. */
+	/*
+	 * The vendor rails are optional: the A57 board node wires only the four
+	 * GPIOs (reset / enable / bklight-en / ldo-1p8), the LCD bias comes from
+	 * the PMI8950 LAB/IBB rails. devm_regulator_get_optional() returns
+	 * ERR_PTR(-ENODEV) when the property is absent - that is NOT an error,
+	 * it just means "no such rail on this board". Only a real failure
+	 * (-EPROBE_DEFER, -EINVAL, ...) should fail probe; treating -ENODEV as
+	 * fatal would leave the panel unregistered and the screen dark.
+	 */
 	ctx->vdd = devm_regulator_get_optional(dev, "vdd");
-	if (IS_ERR(ctx->vdd))
-		return dev_err_probe(dev, PTR_ERR(ctx->vdd), "failed to get vdd\n");
+	if (IS_ERR(ctx->vdd)) {
+		if (PTR_ERR(ctx->vdd) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(ctx->vdd),
+					     "failed to get vdd\n");
+		ctx->vdd = NULL;
+	}
 
 	ctx->vddio = devm_regulator_get_optional(dev, "vddio");
-	if (IS_ERR(ctx->vddio))
-		return dev_err_probe(dev, PTR_ERR(ctx->vddio), "failed to get vddio\n");
+	if (IS_ERR(ctx->vddio)) {
+		if (PTR_ERR(ctx->vddio) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(ctx->vddio),
+					     "failed to get vddio\n");
+		ctx->vddio = NULL;
+	}
 
 	ctx->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(ctx->reset))
@@ -700,7 +720,14 @@ static int a57_nt35521s_probe(struct mipi_dsi_device *dsi)
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
-	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST;
+	/*
+	 * Vendor: qcom,mdss-dsi-traffic-mode = "burst_mode", and both
+	 * qcom,mdss-dsi-on-command-state and -off-command-state are "dsi_lp_mode".
+	 * MIPI_DSI_MODE_LPM makes drm_mipi_dsi emit the init/off sequences with
+	 * MIPI_DSI_MSG_USE_LPM, matching the vendor's lp_mode choice.
+	 */
+	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
+			  MIPI_DSI_MODE_LPM;
 
 	bl = devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
 					    &a57_nt35521s_bl_ops, &props);
@@ -710,7 +737,17 @@ static int a57_nt35521s_probe(struct mipi_dsi_device *dsi)
 	ctx->panel.backlight = bl;
 	ctx->panel.prepare_prev_first = true;
 
-	drm_panel_add(&ctx->panel);
+	/*
+	 * devm_drm_panel_add() instead of drm_panel_add(): it also registers a
+	 * devres action that unlinks the panel, so a probe failure after this
+	 * point (or a later device removal) cannot leave a dangling panel on the
+	 * global list. Note we deliberately do NOT call drm_panel_unprepare()
+	 * from remove(): drm_panel.c warns about exactly that ("Your panel driver
+	 * incorrectly calls drm_panel_unprepare() in its shutdown routine").
+	 */
+	ret = devm_drm_panel_add(dev, &ctx->panel);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to add panel\n");
 
 	ret = mipi_dsi_attach(dsi);
 	if (ret < 0) {
@@ -725,8 +762,12 @@ static int a57_nt35521s_probe(struct mipi_dsi_device *dsi)
 static void a57_nt35521s_remove(struct mipi_dsi_device *dsi)
 {
 	struct oppo_panel *ctx = mipi_dsi_get_drvdata(dsi);
+	int ret;
 
-	mipi_dsi_detach(dsi);
+	ret = mipi_dsi_detach(dsi);
+	if (ret < 0)
+		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
+
 	drm_panel_remove(&ctx->panel);
 }
 
