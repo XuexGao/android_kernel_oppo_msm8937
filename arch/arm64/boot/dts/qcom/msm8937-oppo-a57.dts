@@ -40,8 +40,6 @@
 		bklight-en-gpios = <&tlmm 63 GPIO_ACTIVE_HIGH>;
 		ldo-1p8-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>;
 
-		backlight = <&a57_backlight>;
-
 		port {
 			panel_in: endpoint {
 				remote-endpoint = <&mdss_dsi0_out>;

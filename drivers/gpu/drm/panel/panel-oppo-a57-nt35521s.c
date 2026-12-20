@@ -657,6 +657,7 @@ static int a57_nt35521s_probe(struct mipi_dsi_device *dsi)
 	struct device *dev = &dsi->dev;
 	struct backlight_device *bl;
 	struct oppo_panel *ctx;
+	int ret;
 	const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
 		.brightness = 255,

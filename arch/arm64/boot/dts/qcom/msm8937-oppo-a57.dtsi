@@ -241,11 +241,36 @@
 	status = "okay";
 };
 
+/*
+ * ---- USB ----
+ *
+ * A57 的 USB 是 ChipIdea HS 控制器 + 28nm femtophy（qcom,ci-hdrc +
+ * qcom,usb-hs-28nm-femtophy），与 R9s 的 dwc3 + QUSB2 完全不同。
+ *
+ * ⚠ 28nm femtophy 驱动（drivers/phy/qualcomm/phy-qcom-usb-hs-28nm.c）
+ *   用 devm_regulator_bulk_get() 取 **三个必需** 的 supply：
+ *       vdd       (0.9~1.2V, 数字)      -> pm8937_l2  (1.2V)
+ *       vdda1p8   (1.8V, 模拟)          -> pm8937_l7  (1.8V)
+ *       vdda3p3   (3.3V, 模拟)          -> pm8937_l13 (3.075V)
+ *   devm_regulator_bulk_get() 不是 _optional，少写一个 probe 直接失败
+ *   （-ENODEV），USB 就不工作 —— 表现是插电脑既没有 adb 也没有 fastboot。
+ *   4.9 的 vendor 节点（usb@78db000）写的就是这三条轨：
+ *       hsusb_vdd_dig-supply = <&pm8937_l2>;
+ *       HSUSB_1p8-supply     = <&pm8937_l7>;
+ *       HSUSB_3p3-supply     = <&pm8937_l13>;
+ *
+ *   另外驱动还要 reset "phy"/"por" 与 clock ref/ahb/sleep，
+ *   mainline 的 msm8937.dtsi 已经给全了，不需要覆盖。
+ */
 &usb {
 	status = "okay";
 };
 
 &usb_hs_phy {
+	vdd-supply = <&pm8937_l2>;
+	vdda1p8-supply = <&pm8937_l7>;
+	vdda3p3-supply = <&pm8937_l13>;
+
 	status = "okay";
 };
 
@@ -289,7 +314,20 @@
 	vddio-supply = <&pm8937_l6>;
 };
 
+/*
+ * DSI PHY 的供电。
+ *
+ * dsi_phy_28nm_8937_cfgs（drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm.c:940）
+ * 用的 regulator 表只有一条 dsi_phy_28nm_regulators[] = { "vddio" }，
+ * 取法同样是 devm_regulator_bulk_get_const()（非 optional），
+ * 不接就是 -ENODEV -> PHY probe 失败 -> DSI 起不来 -> 黑屏。
+ *
+ * 4.9 的 msm8937-mdss.dtsi 里 vddio 走 pm8937_l6（1.8V），与触摸 IO 同轨。
+ * （vdda/vcca 是 msm8953 那套 28nm-hpm PHY 才有的，8937 的 LP PHY 不需要。）
+ */
 &mdss_dsi0_phy {
+	vddio-supply = <&pm8937_l6>;
+
 	status = "okay";
 };
 
@@ -380,26 +418,50 @@
 		#size-cells = <0>;
 
 		/*
-		 * 这个节点既是 LED class 设备（label = "backlight"），
-		 * 也被下面的 led-backlight 桥引用（leds = <&backlight_led>）。
-		 * 注意不要把它和"背光设备"本身搞混：led-backlight 节点才是
-		 * /sys/class/backlight/* 的提供者。
+		 * LM3697 的 LED 设备。它导出的 LED class 设备名是 label = "backlight"，
+		 * 也就是 /sys/class/leds/backlight（不是 /sys/class/backlight）。
+		 *
+		 * 下面根节点里的 backlight { compatible = "led-backlight"; leds = ...}
+		 * 才是把它桥成标准 /sys/class/backlight 设备的东西，Android 的
+		 * DisplayPowerController / HAL 通过那条路调光。两处名字别混。
+		 *
+		 * 亮度分辨率：LM3697 是 11-bit（0..2047）LED 控制器。mainline 的
+		 * leds-ti-lmu-common.c:125 ti_lmu_common_get_brt_res() 只有在
+		 * 属性 ti,brightness-resolution 存在时才用 11-bit 路径，否则退回
+		 * MAX_BRIGHTNESS_8BIT(255)。如果这里只写 max-brightness = <2047>
+		 * 而不写 ti,brightness-resolution，led-class 会按 2047 暴露
+		 * sysfs，但写寄存器时走 8-bit 分支，>255 的值被静默截断。
+		 * 所以两者必须一起给（binding: ti,lm3697.yaml）。
+		 *
+		 * default-on：bring-up 阶段没有 Android 用户态去点背光，
+		 * 用 default-on 让内核自己点亮。属性名是 linux,default-trigger
+		 * （led-class.c:522 只读带前缀的名字，裸 default-trigger 被忽略）。
 		 */
 		backlight_led: led@0 {
 			reg = <0>;
 			led-sources = <2>;
 			label = "backlight";
 			function = LED_FUNCTION_BACKLIGHT;
+			ti,brightness-resolution = <2047>;
 			max-brightness = <2047>;
-			default-trigger = "default-on";
+			linux,default-trigger = "default-on";
 		};
 	};
 };
 
 /*
  * 背光桥：把 LM3697 的 LED 暴露成标准 backlight 设备。
- * 面板驱动里 drm_panel_of_backlight() 会按 phandle 找到它，
- * 从而在 panel enable/disable 时自动开关背光。
+ *
+ * 这里**故意不**在 panel@0 里写 `backlight = <&a57_backlight>`：
+ * 面板驱动自己已经注册了 DCS 背光（0x51），而 drm_panel_of_backlight()
+ * 一旦拿到 phandle 就会在 panel enable/disable 时再动一次背光，
+ * 两者叠加会出现"亮度被面板 DCS 写死、sysfs 调不动"的怪状态。
+ *
+ * 现状（与 R9s 一致、均可工作）：
+ *   · /sys/class/backlight/<lm3697>  -> LM3697 的 LED 电流（真正的背光）
+ *   · /sys/class/backlight/<dsi-panel> -> 面板 DCS 0x51（厂商 bl_ctrl_dcs）
+ * Android 侧由 HAL 写 lm3697 这一路；DCS 那一路只在面板初始化时定一个
+ * 基础亮度，不参与日常调光。
  */
 / {
 	a57_backlight: backlight {
@@ -460,7 +522,9 @@
 		Hw,audio_hwid_1 = <&tlmm 90 GPIO_ACTIVE_HIGH>;
 
 		pinctrl-names = "default";
-		pinctrl-0 = <&hw_operator_gpio_active>;
+		pinctrl-0 = <&hw_operator_gpio1_active &hw_operator_gpio2_active
+			     &hw_operator_gpio3_active &hw_sub_gpio1_active
+			     &hw_audio_gpio1_active>;
 	};
 };
 
@@ -472,7 +536,7 @@
 	 *
 	 * mainline 的 msm8937-xiaomi-land.dts 还保留了 <20 4>，但那是
 	 * 那块板的取法 —— A57 的 devinfo 分压脚正是 gpio19/20/21/22，
-	 * 在 Hw,operator-gpio* 里被 veinfo 驱动 gpio_request，
+	 * 在 Hw,operator-gpio* 里被 devinfo 驱动 gpio_request，
 	 * 如果把它们划进 reserved 就会 request 失败、机型识别不出来。
 	 * 所以这里只保留 <0 4>。
 	 */
@@ -503,12 +567,16 @@
 		output-low;
 	};
 
-	/* SD 卡检测：gpio67 */
+	/*
+	 * SD 卡检测：gpio67。
+	 * 4.9 的 msm8937-pinctrl.dtsi 里 sdc2_cd_on 是 bias-pull-up（2mA），
+	 * 这里照 vendor 的上拉，不要用 bias-disable（CD 是高阻输入）。
+	 */
 	sdc2_cd_default: sdc2-cd-default-state {
 		pins = "gpio67";
 		function = "gpio";
 		drive-strength = <2>;
-		bias-disable;
+		bias-pull-up;
 	};
 
 	/* 指纹中断：gpio38 */
@@ -519,9 +587,48 @@
 		bias-pull-up;
 	};
 
-	/* devinfo 的机型分压脚：20/21/22/19/90 */
-	hw_operator_gpio_active: hw-operator-gpio-active-state {
-		pins = "gpio19", "gpio20", "gpio21", "gpio22", "gpio90";
+	/*
+	 * devinfo 的机型分压脚：20/21/22/19/90。
+	 *
+	 * 4.9/4.19 的 msm8937-pinctrl.dtsi 是逐脚配的，不是全都上拉：
+	 *   gpio20  pull-up     (hw_operator_gpio1_active)
+	 *   gpio21  bias-disable (hw_operator_gpio2_active) ← 唯一不拉的一脚
+	 *   gpio22  pull-up     (hw_operator_gpio3_active)
+	 *   gpio19  pull-up     (hw_sub_gpio1_active)
+	 *   gpio90  pull-up     (hw_audio_gpio1_active)
+	 * gpio21 是硬件版本分压的中间抽头，vendor 刻意让它浮空；
+	 * 给它加上拉会改变分压比，读到错误的 HW version。这里按脚拆开。
+	 */
+	hw_operator_gpio1_active: hw-operator-gpio1-active-state {
+		pins = "gpio20";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	hw_operator_gpio2_active: hw-operator-gpio2-active-state {
+		pins = "gpio21";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	hw_operator_gpio3_active: hw-operator-gpio3-active-state {
+		pins = "gpio22";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	hw_sub_gpio1_active: hw-sub-gpio1-active-state {
+		pins = "gpio19";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	hw_audio_gpio1_active: hw-audio-gpio1-active-state {
+		pins = "gpio90";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
@@ -638,7 +745,14 @@
 			regulator-max-microvolt = <2950000>;
 		};
 
-		/* WCNSS 的 vddrfa，4.9/4.19 的 A57 板级都接这条 */
+		/* USB 3.3V，4.9 的 vendor 节点是 HSUSB_3p3-supply = <&pm8937_l13> */
+		pm8937_l13: l13 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3075000>;
+		};
+
+		/* WCNSS 的 vddrfa（4.9 的 vendor 平台层用它，这里只保留标签；
+		 * 本机 WCNSS 尚未启用，见文件末尾的说明） */
 		pm8937_l19: l19 {
 			regulator-min-microvolt = <1225000>;
 			regulator-max-microvolt = <1350000>;
@@ -655,22 +769,39 @@
 	};
 };
 
-/* WCNSS（WiFi/BT）供电，照 mainline 的 msm8937 板级写法 */
+/*
+ * ---- WCNSS（WiFi/BT）：保持 disabled，理由见下 ----
+ *
+ * 本文件刻意不给 &wcnss / &wcnss_iris 接任何 regulator：
+ *
+ *   1) 4.9 与 4.19 的 A57 板级（oppo-msm8937/msm8937-mtp.dtsi）里根本没有
+ *      WCNSS 的 regulator 覆盖，供电沿用 vendor 平台默认值。照抄别的板子
+ *      （例如 msm8937-xiaomi-land.dts）会引入不属于本机的取值。
+ *
+ *   2) mainline 的 qcom,wcn3620 在 drivers/remoteproc/qcom_wcnss_iris.c
+ *      里用 devm_regulator_bulk_get() 取四个**必需** supply，而且带死电压：
+ *          vddxo  = 1800000..1800000
+ *          vddrfa = 1300000..1300000
+ *          vddpa  = 3300000..3300000
+ *          vdddig = 1800000..1800000
+ *      PM8937 上可用的轨是 l19(1.225~1.35V) / l9(3.0~3.3V)，范围对不上，
+ *      regulator_set_voltage() 会被核心夹到 max 或返回 -EINVAL，
+ *      iris probe 直接失败 —— 结果不是"WiFi 慢"，而是 WCNSS 起不来。
+ *
+ *   3) msm8937.dtsi 用的是 qcom,pronto-v3-pil，而 qcom_wcnss.c 对
+ *      pronto-v3 明确跳过 PD regulator（原文注释：Do nothing if vregs
+ *      do not include PD regulators），所以往 &wcnss 上写 vddpx-supply
+ *      也不会被用到，纯属误导。
+ *
+ * 结论：在没有 A57 真机 dmesg 佐证之前不臆造 WCNSS 供电，保持 disabled。
+ * 要开 WiFi 时按真机的 regulator 报错逐条补，别照抄其它板子的取值。
+ */
 &wcnss {
-	vddpx-supply = <&pm8937_l5>;
-	status = "okay";
-};
-
-&wcnss_iris {
-	compatible = "qcom,wcn3620";
-	vddxo-supply = <&pm8937_l7>;
-	vddrfa-supply = <&pm8937_l19>;
-	vddpa-supply = <&pm8937_l9>;
-	vdddig-supply = <&pm8937_l5>;
+	status = "disabled";
 };
 
 &wcnss_mem {
-	status = "okay";
+	status = "disabled";
 };
 
 &xo_board {
