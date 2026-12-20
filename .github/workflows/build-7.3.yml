@@ -27,15 +27,24 @@ name: Build 7.3 Kernel
 on:
   workflow_dispatch:
     inputs:
+      device:
+        description: '机型'
+        required: false
+        default: 'r9s'
+        type: choice
+        options:
+          - r9s
+          - a57
       defconfig:
         description: '要构建的 defconfig'
         required: false
-        default: 'gki_defconfig'
+        default: 'msm8953-oppo_defconfig'
         type: choice
         options:
+          - msm8953-oppo_defconfig
+          - msm8937-oppo_defconfig
           - gki_defconfig
           - defconfig
-          - msm8953-oppo_defconfig
       diag:
         description: '诊断内核（挂死自动转 panic + initcall_debug，只为抓日志）'
         required: false
@@ -117,14 +126,31 @@ jobs:
       - name: 配置内核
         run: |
           set -euo pipefail
-          CFG="${{ inputs.defconfig || 'gki_defconfig' }}"
+          CFG="${{ inputs.defconfig || 'msm8953-oppo_defconfig' }}"
+          DEV="${{ inputs.device || 'r9s' }}"
           if [ ! -f "arch/arm64/configs/$CFG" ]; then
             echo "::error::找不到 defconfig: arch/arm64/configs/$CFG"
             echo "可用的 defconfig："
             ls arch/arm64/configs/
             exit 1
           fi
+          # 机型与 defconfig 必须一致，否则会做出一个"配置是 R9s、dtb 是 A57"
+          # 或者反过来 的坏包 —— 这种包刷进去只会卡 logo 且没有日志。
+          case "$DEV" in
+            r9s) WANT_CFG=msm8953-oppo_defconfig
+                 WANT_DTBS="msm8953-oppo-r9s.dtb msm8953-oppo-r9sk.dtb" ;;
+            a57) WANT_CFG=msm8937-oppo_defconfig
+                 WANT_DTBS="msm8937-oppo-a57.dtb" ;;
+            *) echo "::error::未知机型 $DEV"; exit 1 ;;
+          esac
+          if [ "$CFG" != "$WANT_CFG" ] && [ "$CFG" != "gki_defconfig" ] && [ "$CFG" != "defconfig" ]; then
+            echo "::error::机型 $DEV 应该用 $WANT_CFG，但选的是 $CFG"
+            exit 1
+          fi
           echo "CFG=${CFG}" >> "$GITHUB_ENV"
+          echo "DEV=${DEV}" >> "$GITHUB_ENV"
+          echo "OPPO_DTBS=${WANT_DTBS}" >> "$GITHUB_ENV"
+          echo "=== 机型 ${DEV}：defconfig=${CFG}，dtb = ${WANT_DTBS} ==="
 
           # ---- 诊断内核 ----
           # 这台设备没有串口，ramoops 是唯一日志通道，而 record 区只在
@@ -194,13 +220,16 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- \
             -j"$(nproc)" Image.gz 2>&1 | tee -a build.log
 
-          # Image.gz-dtb：Image.gz + 本机型两个 dtb 的拼接体。
-          # 必须排在 dtbs 之后（Makefile 里 CAF_DTB_OBJS 依赖它），
-          # 且只认 msm8953-oppo-{r9s,r9sk}.dtb —— 若用 find 全树拼
-          # 会把 400+ 个其它厂商的 dtb 一起塞进去。
+          # Image.gz-dtb：Image.gz + 本机型 dtb 的拼接体。
+          # 必须排在 dtbs 之后（Makefile 里 CAF_DTB_OBJS 依赖它）。
+          # OPPO_VARIANT 决定拼哪些 dtb：
+          #   a57 -> msm8937-oppo-a57.dtb
+          #   其它 -> msm8953-oppo-{r9s,r9sk}.dtb
+          # 若用 find 全树拼会把 400+ 个其它厂商的 dtb 一起塞进去。
           make ARCH=arm64 \
             CC="ccache aarch64-linux-gnu-gcc" \
             CROSS_COMPILE=aarch64-linux-gnu- \
+            OPPO_VARIANT="${DEV}" \
             Image.gz-dtb 2>&1 | tee -a build.log
 
           echo "::group::CCache 统计"
@@ -242,9 +271,9 @@ jobs:
           fi
 
           echo "=== OPPO 设备树产物 ==="
-          # 只关心这两个机型；其余 400+ 个 dtb 是 ACK 带进 来的其它
-          # 厂商机型（小米 / 摩托罗拉 / 其它高通平台），不会进刷机包。
-          for d in msm8953-oppo-r9s.dtb msm8953-oppo-r9sk.dtb; do
+          # 只关心本次机型；其余 400+ 个 dtb 是 ACK 带进来的其它厂商
+          # 机型（小米 / 摩托罗拉 / 其它高通平台），不会进刷机包。
+          for d in $OPPO_DTBS; do
             F="arch/arm64/boot/dts/qcom/$d"
             if [ -f "$F" ]; then
               echo "  OK   $d ($(stat -c %s "$F") bytes)"
@@ -255,11 +284,16 @@ jobs:
           done
 
           echo "=== 其他 MSM8953/8937 DTB（仅列出，不进包）==="
-          ls arch/arm64/boot/dts/qcom/ 2>/dev/null | grep -E '^msm8953-|^msm8937-' | grep -v '^msm8953-oppo' || true
+          ls arch/arm64/boot/dts/qcom/ 2>/dev/null | grep -E '^msm8953-|^msm8937-' \
+            | grep -vE 'msm(8953|8937)-oppo-' || true
 
-          echo "=== Image.gz-dtb 自检（只应含 2 个 dtb）==="
+          echo "=== Image.gz-dtb 自检（只应含本机型的 dtb）==="
+          EXPECTED_DTB_COUNT="$(echo $OPPO_DTBS | wc -w)"
+          export EXPECTED_DTB_COUNT
           python3 - <<'PYDTB'
           import sys
+          import os
+          want = int(os.environ["EXPECTED_DTB_COUNT"])
           data = open("arch/arm64/boot/Image.gz-dtb", "rb").read()
           assert data[:3] == b"\x1f\x8b\x08", "Image.gz-dtb 开头不是 gzip 流"
           cnt = 0
@@ -271,11 +305,69 @@ jobs:
               cnt += 1
               pos += 4
           print(f"  Image.gz-dtb 内含 {cnt} 个 dtb")
-          assert cnt == 2, f"期望正好 2 个 dtb，实际 {cnt}"
+          assert cnt == want, f"期望 {want} 个 dtb，实际 {cnt}"
           PYDTB
 
           echo "=== 内嵌 .config 可提取（IKCONFIG）==="
           grep -E '^CONFIG_IKCONFIG' .config || true
+
+          # ---- 机型专项自检 ----
+          # Kconfig 里写了的符号不一定真的生效（依赖不满足时会被静默丢弃），
+          # 所以这里逐项断言。R9s 与 A57 的平台层完全不同：
+          #   R9s  MSM8953 -> MSM_GCC_8953 / PINCTRL_MSM8953
+          #   A57  MSM8940 -> MSM_GCC_8917 / PINCTRL_MSM8917 / INTERCONNECT_QCOM_MSM8937
+          if [ "${DEV}" = "a57" ]; then
+            echo "=== A57 专项自检 ==="
+            fail=0
+            for pair in "CONFIG_MSM_GCC_8917=y" \
+                        "CONFIG_PINCTRL_MSM8917=y" \
+                        "CONFIG_INTERCONNECT_QCOM_MSM8937=y" \
+                        "CONFIG_REGULATOR_QCOM_SMD_RPM=y" \
+                        "CONFIG_QCOM_CLK_SMD_RPM=y" \
+                        "CONFIG_DRM_MSM=y" \
+                        "CONFIG_DRM_MSM_DSI=y" \
+                        "CONFIG_DRM_MSM_DSI_28NM_PHY=y" \
+                        "CONFIG_DRM_MSM_MDP5=y" \
+                        "CONFIG_DRM_PANEL_OPPO_A57_HX8394F=y" \
+                        "CONFIG_DRM_PANEL_OPPO_A57_NT35521S=y" \
+                        "CONFIG_BACKLIGHT_LED=y" \
+                        "CONFIG_MFD_TI_LMU=y" \
+                        "CONFIG_LEDS_LM3697=y" \
+                        "CONFIG_LEDS_TI_LMU_COMMON=y" \
+                        "CONFIG_TOUCHSCREEN_GOODIX=y" \
+                        "CONFIG_INPUT_FPC1020=y" \
+                        "CONFIG_MACH_OPPO=y" \
+                        "CONFIG_MACH_OPPO_MSM8937=y" \
+                        "CONFIG_MACH_16061=y" \
+                        "CONFIG_OPPO_DEVICE_INFO=y" \
+                        "CONFIG_SQUASHFS=y" \
+                        "CONFIG_PSTORE_RAM=y" \
+                        "CONFIG_SECURITY_SELINUX=y" \
+                        "CONFIG_BLK_DEV_DM=y" \
+                        "CONFIG_DM_VERITY=y"; do
+              grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
+            done
+            # A57 用的 HX8394F/NT35521S 面板是 VIDEO 模式，
+            # 与 R9s 的 CMD 模式面板不同，这里只确认 DRM 面板框架在。
+            grep -qE '^CONFIG_DRM_PANEL=y' .config \
+              && echo "  OK   DRM_PANEL=y" || { echo "  MISS DRM_PANEL"; fail=1; }
+            [ "$fail" = 0 ] || { echo "::error::A57 专项项未生效"; exit 1; }
+          else
+            echo "=== R9s 专项自检 ==="
+            fail=0
+            for pair in "CONFIG_MSM_GCC_8953=y" \
+                        "CONFIG_PINCTRL_MSM8953=y" \
+                        "CONFIG_DRM_PANEL_OPPO_EA8064=y" \
+                        "CONFIG_DRM_PANEL_JDI_R63452=y" \
+                        "CONFIG_LEDS_LM3697=y" \
+                        "CONFIG_MACH_OPPO_MSM8953=y" \
+                        "CONFIG_MACH_16017=y" \
+                        "CONFIG_MACH_16027=y" \
+                        "CONFIG_OPPO_DEVICE_INFO=y"; do
+              grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
+            done
+            [ "$fail" = 0 ] || { echo "::error::R9s 专项项未生效"; exit 1; }
+          fi
 
           if [ "${{ inputs.twrp }}" = "true" ]; then
             echo "=== TWRP 内核自检 ==="
@@ -361,19 +453,36 @@ jobs:
           cp arch/arm64/boot/Image.gz-dtb out/Image.gz-dtb
           gzip -dc arch/arm64/boot/Image.gz > out/Image
 
-          # 只放这两个机型 —— 其它 400+ 个 dtb 全是 ACK 里的
+          # 只放本次机型 —— 其它 400+ 个 dtb 全是 ACK 里的
           # 小米/摩托罗拉等其它厂商机型，跟 OPPO 无关，不进包。
-          for dtb in msm8953-oppo-r9s.dtb msm8953-oppo-r9sk.dtb; do
+          #
+          # ids 文件名带上机型前缀：R9s 用 msm8953-oppo-dtb-ids.txt（保持
+          # 与原产物一致），A57 用 msm8937-oppo-dtb-ids.txt。
+          if [ "${DEV}" = "a57" ]; then
+            DTB_IDS="msm8937-oppo-dtb-ids.txt"
+          else
+            DTB_IDS="msm8953-oppo-dtb-ids.txt"
+          fi
+          echo "DTB_IDS=${DTB_IDS}" >> "$GITHUB_ENV"
+          : > "out/${DTB_IDS}"
+
+          for dtb in $OPPO_DTBS; do
             cp "arch/arm64/boot/dts/qcom/$dtb" out/
             # 用 dtc 反编译取 msm-id / board-id，写进 ids 文本供刷机时重建 QCDT。
+            #
+            # 注意 msm-id 是 <platform variant> 两个 cell，board-id 是
+            # <type board qc> 三个 cell：
+            #   R9s  <293 0>      <8 0 16017>
+            #   A57  <313 0>      <8 0 16061>
+            # 所以 msm-id 取第一个数、board-id 取最后一个数。
             DTXT="$(mktemp)"
             dtc -I dtb -O dts "arch/arm64/boot/dts/qcom/$dtb" 2>/dev/null > "$DTXT"
             MSM_ID="$(grep -m1 'qcom,msm-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | head -1)"
             BRD_ID="$(grep -m1 'qcom,board-id' "$DTXT" | grep -oE '0x[0-9a-f]+' | tail -1)"
             rm -f "$DTXT"
-            echo "$dtb $((MSM_ID)) $((BRD_ID))" >> out/msm8953-oppo-dtb-ids.txt
+            echo "$dtb $((MSM_ID)) $((BRD_ID))" >> "out/${DTB_IDS}"
           done
-          cat out/msm8953-oppo-dtb-ids.txt
+          cat "out/${DTB_IDS}"
 
           {
             echo "KERNEL_RELEASE=${KREL}"
@@ -385,11 +494,11 @@ jobs:
 
           echo "=== out/ ==="
           ls -la out/
-          # 最后确认 out/ 里没有任何非 OPPO 的 dtb
-          ls out/*.dtb | grep -v 'msm8953-oppo-' && {
+          # 最后确认 out/ 里没有任何非本机型的 dtb
+          ls out/*.dtb | grep -vE 'msm(8953|8937)-oppo-' && {
             echo "::error::out/ 里混入了非 OPPO dtb"
             exit 1
-          } || echo "  OK   out/ 只有 OPPO 的 2 个 dtb"
+          } || echo "  OK   out/ 只有本机型的 dtb（${OPPO_DTBS}）"
 
       - name: 打包 AnyKernel3 刷机包
         run: |
@@ -405,17 +514,22 @@ jobs:
             # TWRP 内核必须刷到 recovery 分区（保留 boot 分区原系统）
             export AK3_BLOCK="/dev/block/bootdevice/by-name/recovery"
           fi
-          ci/mkflashable.sh out "r9s-android-7.3${SUF}-${KREL}-${DATE}.zip"
+          # OPPO_DTBS / OPPO_DTB_IDS_FILE / OPPO_ZIP_PREFIX 都从环境带过去，
+          # mkflashable.sh 按它们选机型、选 ids 文件、命名产物。
+          export OPPO_DTBS
+          export OPPO_DTB_IDS_FILE="${DTB_IDS}"
+          export OPPO_ZIP_PREFIX="${DEV}"
+          ci/mkflashable.sh out "${DEV}-android-7.3${SUF}-${KREL}-${DATE}.zip"
 
       - name: 上传构建产物（Artifact）
         uses: actions/upload-artifact@v4
         with:
-          name: out-7.3-oppo
-          # 只上传 AK3 刷机包本身（里面已经含 Image.gz-dtb 与两个机型 dtb），
+          name: out-7.3-${{ inputs.device || 'r9s' }}
+          # 只上传 AK3 刷机包本身（里面已经含 Image.gz-dtb 与本机型 dtb），
           # 不再单独上传散落的 dtb —— 之前产物里混进了 400+ 个 ACK 自带的
           # 小米/摩托罗拉等机型 dtb，全是无关文件。
           path: |
-            out/r9s-android-7.3*.zip
+            out/*-android-7.3*.zip
             out/meta.env
             build.log
           if-no-files-found: error

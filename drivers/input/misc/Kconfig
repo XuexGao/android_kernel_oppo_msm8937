@@ -1023,4 +1023,21 @@ config INPUT_STPMIC1_ONKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
 
+config INPUT_FPC1020
+	tristate "FPC1020 fingerprint sensor platform support"
+	depends on OF && GPIOLIB
+	help
+	  Say Y here to enable the FPC1020 (Fingerprint Cards BTP) sensor
+	  platform glue driver used on OPPO MSM8937/MSM8940 devices such as
+	  the A57 (16061).
+
+	  The sensor itself speaks SPI from userspace; this driver only owns
+	  the electrical side (IRQ line, vdd_io regulator, wake locks) and
+	  exports sysfs knobs for the fingerprint HAL. The physical Home key
+	  is wired through the same sensor, so without this driver the Home
+	  button does not work.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called fpc1020_tee.
+
 endif

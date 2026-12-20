@@ -64,12 +64,27 @@ include $(srctree)/drivers/firmware/efi/libstub/Makefile.zboot
 #    ci/mkflashable.sh 里的 ak3-oppo-replace-dt.sh（刷机时替换 $SPLITIMG/dt）。
 #    保留这条规则只是为了产物形态与 4.9/4.19/6.12 一致，且无害。
 #
-# 必须只拼本机型的两个 dtb：如果图省事用 `find ... -name '*.dtb'` 全树拼，
+# 必须只拼本机型的 dtb：如果图省事用 `find ... -name '*.dtb'` 全树拼，
 # 会把 400+ 个其它厂商的 dtb（小米 / 摩托罗拉 / 其它高通平台）一起塞进去，
-# 产物从 16MB 涨到几十 MB，而且 CAF 的 ABL 是按顺序扫描找第一个匹配的，
+# 产物从 16MB 涨到几十 MB，而 CAF 的 ABL 是按顺序扫描找第一个匹配的，
 # 混进别的机型有挑错的风险。
+#
+# 机型选择：
+#   · 默认仍是 R9s + R9sk（原来的调用和产物不变）；
+#   · A57 构建用 make ... OPPO_VARIANT=a57 Image.gz-dtb，只拼
+#     msm8937-oppo-a57.dtb —— A57 的 SoC 是 MSM8940，与 MSM8953 的 dtb
+#     绝不能出现在同一份镜像里。
+#   · OPPO_DTB_EXTRA 可追加本次要拼的 dtb 名（CI 用 make 变量传入），
+#     这样 workflow 里选哪个机型，Makefile 就只拼哪些，不会漏也不会混。
 # -----------------------------------------------------------------------------
+OPPO_VARIANT ?= r9s
+
+ifeq ($(OPPO_VARIANT),a57)
+CAF_DTB_NAMES := msm8937-oppo-a57.dtb
+else
 CAF_DTB_NAMES := msm8953-oppo-r9s.dtb msm8953-oppo-r9sk.dtb
+endif
+CAF_DTB_NAMES += $(OPPO_DTB_EXTRA)
 CAF_DTB_OBJS  = $(addprefix $(obj)/dts/qcom/, $(CAF_DTB_NAMES))
 
 targets += Image.gz-dtb

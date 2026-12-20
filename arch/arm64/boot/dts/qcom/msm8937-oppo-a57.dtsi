@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * OPPO A57 (16061) —— MSM8940 / MSM8937 + PM8937 + PMI8950
+ *
+ * 本文件是 A57 的公共板级，msm8937-oppo-a57.dts 按面板/触摸差异再派生。
+ *
+ * 数据来源（逐项注明出处，方便日后核对）：
+ *   · 4.9 分支 lineage-22.1
+ *       arch/arm64/boot/dts/qcom/msm8940-pmi8950-mtp_16061.dts
+ *       arch/arm64/boot/dts/qcom/oppo-msm8937/msm8937-mtp.dtsi
+ *       arch/arm64/boot/dts/qcom/oppo-msm8937/msm8937-pinctrl.dtsi
+ *       arch/arm64/boot/dts/qcom/oppo-msm8937/msm8937-regulator.dtsi
+ *       arch/arm64/configs/lineageos_A57_defconfig
+ *   · 4.19 分支 lineage-22.1-k4.19
+ *       arch/arm64/boot/dts/vendor/qcom/msm8940-pmi8950-mtp_16061.dts
+ *       arch/arm64/boot/dts/vendor/qcom/oppo-msm8937/*
+ *       arch/arm64/configs/vendor/oppo-a57.config
+ *
+ * 与 R9s(16017/16027, MSM8953) 的差异（决定了本文件不能复用 msm8953-oppo-common.dtsi）：
+ *   · SoC 是 MSM8940（MSM8937 同 die 的 SKU，msm-id 313 / 294）
+ *   · PMIC 是 PM8937 + PMI8950（R9s 是 PM8953 + PMI8950）
+ *   · 触摸屏是 Goodix GT5688 (i2c_3 0x5d)，R9s 是 Synaptics S3320 (i2c_3 0x20)
+ *   · 面板是 720x1280 的 HX8394F / NT35521S（R9s 是 1080x1920 的 EA8064 / R63452）
+ *   · 背光 LM3697 挂在 i2c_3 0x36（R9s 在 i2c_2 0x36）
+ *   · 没有 VOOC 快充 / BQ27541 外挂电量计（4.19 的 oppo-a57.config 明确不启用）
+ *   · 有 FPC1020 指纹 + Home 键
+ *
+ * ⚠ 本文件在 ACK 7.3 上的定位和 R9s 一样：mainline 平台层 + OPPO 板级，
+ *   不是能跑 Android 用户态的完整 vendor 栈。缺的部分（KGSL / ION / camera /
+ *   QDSP6 音频路由）见 README 与 6.12/7.3 分支的现有说明。
+ */
+
+#include <dt-bindings/arm/qcom,ids.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/clock/qcom,gcc-msm8917.h>
+#include <dt-bindings/power/qcom-rpmpd.h>
+
+#include "msm8937.dtsi"
+#include "pm8937.dtsi"
+#include "pmi8950.dtsi"
+
+/*
+ * mainline 的 msm8937.dtsi 里 qseecom 区放在 0x85b00000（8MiB），
+ * 而 A57（和 R9s 一样）的实际布局是 other_ext 区在 0x84a00000 起 25MiB，
+ * TZ 的 secure app 区也在这一带。按 4.9 的 msm8937.dtsi 覆盖成 0x84a00000。
+ */
+/delete-node/ &qseecom_mem;
+
+/ {
+	model = "OPPO A57";
+	compatible = "oppo,a57", "qcom,msm8940", "qcom,msm8937";
+	chassis-type = "handset";
+
+	/*
+	 * MSM8940 是 MSM8937 的同 die SKU。4.9 的 msm8940-pmi8950-mtp_16061.dts
+	 * 里 qcom,msm-id 由 msm8940.dtsi 给出 313；4.19 的同一份板级文件
+	 * 只写了 board-id，靠平台层带 msm-id。这里显式写死，ABL 按这个挑 DTB。
+	 */
+	qcom,msm-id = <QCOM_ID_MSM8940 0x0>, <QCOM_ID_MSM8937 0x0>;
+	qcom,board-id = <8 0 16061>;
+
+	aliases {
+		mmc0 = &sdhc_1;
+		mmc1 = &sdhc_2;
+		serial0 = &blsp1_uart2;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * 诊断用：bootloader 留在 0x90001000 的连续 framebuffer。
+		 *
+		 * 与 R9s 的 msm8953-oppo-common.dtsi 完全同构 —— 只有
+		 * CONFIG_FB_SIMPLE=y 且 DRM_MSM 关闭时才会被 simplefb 绑成
+		 * fbcon（-diag/-screen 构建），把内核 printk 画在屏幕上。
+		 * 正常构建里 DRM 接管 MDSS，这个节点是惰性的。
+		 *
+		 * 720x1280x3 = 2764800 字节（0x2A3000），比 R9s 的 1080p 小。
+		 */
+		framebuffer@90001000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0x90001000 0x0 (720 * 1280 * 3)>;
+
+			width = <720>;
+			height = <1280>;
+			stride = <(720 * 3)>;
+			format = "r8g8b8";
+
+			/* 数组顺序必须与下面的 clocks 一一对应。 */
+			power-domains = <&gcc MDSS_GDSC>;
+
+			clocks = <&gcc GCC_MDSS_AHB_CLK>,
+				 <&gcc GCC_MDSS_AXI_CLK>,
+				 <&gcc GCC_MDSS_VSYNC_CLK>,
+				 <&gcc GCC_MDSS_MDP_CLK>,
+				 <&gcc GCC_MDSS_BYTE0_CLK>,
+				 <&gcc GCC_MDSS_PCLK0_CLK>,
+				 <&gcc GCC_MDSS_ESC0_CLK>;
+		};
+	};
+
+	/*
+	 * 音量键。GPIO 号取自 4.9 的 oppo-msm8937/msm8937-mtp.dtsi：
+	 *   vol_up   gpios = <&tlmm 127 0x1>;   (active low)
+	 *   vol_down gpios = <&tlmm 128 0x1>;
+	 * 电源键走 pm8937_resin（见文件末尾），Home 键走 FPC1020 指纹。
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio_key_active>;
+
+		key-volume-up {
+			label = "Volume Up";
+			gpios = <&tlmm 127 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <15>;
+		};
+
+		key-volume-down {
+			label = "Volume Down";
+			gpios = <&tlmm 128 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <15>;
+		};
+	};
+
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/*
+	 * 触摸屏 2.8V。4.19 的 oppo-msm8937/msm8937-regulator.dtsi 里是
+	 *    touchpanel_vdd { gpio = <&tlmm 93 0>; enable-active-high; }
+	 * mainline 的 regulator-fixed 用无名的 "gpios"（gpiod_get_optional(NULL)），
+	 * 所以属性名要写 gpios 而不是 gpio —— 两者在 gpiolib-of 里都能解析，
+	 * 但 regulator-fixed 那边取的是 con_id == NULL 的那一路。
+	 * Goodix 驱动会按 AVDD28-supply 去 enable 它。
+	 */
+	touchpanel_vdd: regulator-touchpanel-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "touchpanel_vdd";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpios = <&tlmm 93 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	reserved-memory {
+		/*
+		 * 0x84a00000 起 25MiB：TZ/secure app 区（与 4.9 的
+		 * msm8937.dtsi 里 other_ext_mem 一致）。mainline 默认的
+		 * 0x85b00000/8MiB 只覆盖了后半段。
+		 */
+		qseecom_mem: qseecom@84a00000 {
+			reg = <0x0 0x84a00000 0x0 0x1900000>;
+			no-map;
+		};
+
+		/* bootloader 交接的 framebuffer，标记为不可回收 */
+		cont_splash_mem: cont-splash@90001000 {
+			reg = <0x0 0x90001000 0x0 (720 * 1280 * 3)>;
+			no-map;
+		};
+
+		/*
+		 * ramoops：地址与各段大小必须和 4.9/TWRP **完全一致**，
+		 * 否则 TWRP 用 4.9 的边界去解析我们写的转储会错位。
+		 *
+		 * 4.9 的 oppo-msm8937/msm8937.dtsi：
+		 *   reg = <0 0xb0000000 0 0x800000>;
+		 *   record-size 0x200000 / console-size 0x200000 / pmsg-size 0x200000
+		 * → dump_mem_sz = 8-2-2 = 4MiB → 2 个 2MiB 的 dmesg 槽。
+		 *
+		 * 这段结论在 7.3-test 的 R9s 上已用真机验证过（见提交
+		 * "fix(ramoops): 各段大小对齐 4.9/TWRP"），A57 沿用。
+		 */
+		ramoops: ramoops@b0000000 {
+			compatible = "ramoops";
+			reg = <0x0 0xb0000000 0x0 0x800000>;
+
+			console-size = <0x200000>;
+			ftrace-size = <0>;
+			record-size = <0x200000>;
+			pmsg-size = <0x200000>;
+			ecc-size = <0>;
+			no-map;
+
+			/*
+			 * max-reason = 5 (KMSG_DUMP_MAX)：把 UNDEF/PANIC/OOPS/
+			 * EMERG/SHUTDOWN 全记下来。默认值 2 只记 oops/panic，
+			 * "开机几秒后正常重启" 走 SHUTDOWN(4) 就什么都不留。
+			 */
+			max-reason = <5>;
+		};
+	};
+};
+
+/*
+ * ---- 存储 ----
+ *
+ * 4.9 的 msm8937-mtp.dtsi：
+ *   sdhc_1  vdd = pm8937_l8 / vdd-io = pm8937_l5，非可移除（eMMC）
+ *   sdhc_2  vdd = pm8937_l11 / vdd-io = pm8937_l12，cd-gpios = <&tlmm 67 0>
+ * mainline 的 sdhci-msm 用标准的 vmmc/vqmmc 属性名。
+ */
+&sdhc_1 {
+	vmmc-supply = <&pm8937_l8>;
+	vqmmc-supply = <&pm8937_l5>;
+
+	status = "okay";
+};
+
+&sdhc_2 {
+	vmmc-supply = <&pm8937_l11>;
+	vqmmc-supply = <&pm8937_l12>;
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sdc2_default &sdc2_cd_default>;
+	pinctrl-1 = <&sdc2_sleep &sdc2_cd_default>;
+
+	cd-gpios = <&tlmm 67 GPIO_ACTIVE_LOW>;
+
+	status = "okay";
+};
+
+/* 串口：4.9 的 msm8937-mtp.dtsi 把 blsp1_uart2 打开做 console */
+&blsp1_uart2 {
+	status = "okay";
+};
+
+&usb {
+	status = "okay";
+};
+
+&usb_hs_phy {
+	status = "okay";
+};
+
+/* eMMC/SD 的引脚驱动强度沿用 4.9 的板级配置 */
+&sdc2_cmd_default {
+	drive-strength = <12>;
+};
+
+&sdc2_data_default {
+	drive-strength = <12>;
+};
+
+/*
+ * ---- 显示链路 ----
+ *
+ * msm8937.dtsi 里 mdss/mdp/mdss_dsi0/mdss_dsi0_phy 都是现成的：
+ *   mdp     compatible = "qcom,msm8937-mdp5"（mdp5_cfg.c 有 msm8937 配置）
+ *   dsi ctrl compatible = "qcom,mdss-dsi-ctrl"
+ *   dsi phy  compatible = "qcom,dsi-phy-28nm-8937"（dsi_phy_28nm_8937_cfgs）
+ * 所以 mainline drm/msm 的 MDP5 + DSI 驱动可以直接用。
+ *
+ * 供电（4.9 的 msm8937-mdss.dtsi）：
+ *   vdda-supply  = <&pm8937_l2>   1.2 V
+ *   vddio-supply = <&pm8937_l6>   1.8 V
+ * 不接真实调节器的话驱动拿 dummy，PHY/PLL 不加电，PLL 锁不住，
+ * byte/pclk 两个 RCG 的 update_config() 会超时 —— 表现就是黑屏。
+ * 这与 R9s 上踩过的坑完全一样（见 msm8953-oppo-common.dtsi 的长注释）。
+ */
+&mdss {
+	status = "okay";
+};
+
+&mdp {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	status = "okay";
+
+	vdda-supply = <&pm8937_l2>;
+	vddio-supply = <&pm8937_l6>;
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+};
+
+/*
+ * DSI1 在 A57 上是单面板（4.9 的 msm8937-mtp.dtsi 明确 status = "disabled"），
+ * 保持关闭。
+ */
+&mdss_dsi1 {
+	status = "disabled";
+};
+
+&mdss_dsi1_phy {
+	status = "disabled";
+};
+
+/*
+ * ---- 触摸屏：Goodix GT5688 ----
+ *
+ * 4.9 的 oppo-msm8937/msm8937-mtp.dtsi：
+ *   goodix_ts@5d {
+ *       compatible = "goodix,gt1x";
+ *       reg = <0x5d>;
+ *       interrupts = <65 0x2001>;           (GPIO 65, falling)
+ *       vdd_2v8-supply = <&touchpanel_vdd>;
+ *       vcc_1v8-supply = <&pm8937_l6>;
+ *       irq-gpio   = <&tlmm 65 0x2001>;
+ *       reset-gpio = <&tlmm 64 0x1>;
+ *       触摸尺寸 720x1280，tx-rx 13/24
+ *   }
+ *
+ * mainline 的 drivers/input/touchscreen/goodix.c 认识 "goodix,gt5688"，
+ * 但用的是标准绑定：irq-gpios / reset-gpios / AVDD28-supply / VDDIO-supply。
+ * 这里按 mainline 绑定写，引脚与电压完全照 4.9。Goodix 的 186~240 字节
+ * 配置表由 mainline 驱动自己从芯片读回（goodix_read_config），不需要搬
+ * vendor 的 GTP_CFG_GROUP_* 静态表。
+ *
+ * 注意 pin 配置：4.9 的 oppo-msm8937/msm8937-pinctrl.dtsi 把
+ *   ts_int_active   改成 bias-pull-down + input-enable
+ *   ts_reset_active 改成 output-low
+ * 这里保持一致（这两个修改就是 A57 上真机验证过的版本）。
+ */
+&blsp1_i2c3 {
+	status = "okay";
+
+	touchscreen@5d {
+		compatible = "goodix,gt5688";
+		reg = <0x5d>;
+
+		interrupts-extended = <&tlmm 65 IRQ_TYPE_EDGE_FALLING>;
+		irq-gpios = <&tlmm 65 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&ts_int_active &ts_reset_active>;
+
+		AVDD28-supply = <&touchpanel_vdd>;
+		VDDIO-supply = <&pm8937_l6>;
+
+		touchscreen-size-x = <720>;
+		touchscreen-size-y = <1280>;
+	};
+
+	/*
+	 * 背光：TI LM3697 @ i2c_3 0x36，enable GPIO 68。
+	 *
+	 * 4.9 的 oppo-msm8937/msm8937-mtp.dtsi：
+	 *   lm3697@36 { ti,enable-gpio = <&tlmm 68 0>; led-sources = <2>;
+	 *               max-current-milliamp = <18>; initial-brightness = <1024>; }
+	 *
+	 * 换算到 mainline leds-lm3697 绑定（与 R9s 的写法一致）：
+	 *   · enable-gpios 对应驱动里的 devm_gpiod_get(dev, "enable")
+	 *   · 子节点用 reg 表示 control bank（0 或 1），不是 led-sources 的值
+	 *   · 线性的 LED class 设备，再由 led-backlight 桥成 /sys/class/backlight
+	 *
+	 * ⚠ 4.19 的 A57 真机踩过：LM3697 是 TI LMU MFD 的子设备，
+	 *   CONFIG_MFD_TI_LMU 不开 → ti,lm3697 绑不上 → lm3697_bl 不 probe →
+	 *   /sys/class/backlight 里没有设备 → 锁屏后写背光失败黑屏。
+	 *   mainline 的 LEDS_LM3697 不依赖 MFD_TI_LMU（它是纯 i2c 驱动），
+	 *   但两边的 LED 名字要一致，所以下面用 label = "backlight"。
+	 */
+	lm3697: led-controller@36 {
+		compatible = "ti,lm3697";
+		reg = <0x36>;
+
+		enable-gpios = <&tlmm 68 GPIO_ACTIVE_HIGH>;
+
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * 这个节点既是 LED class 设备（label = "backlight"），
+		 * 也被下面的 led-backlight 桥引用（leds = <&backlight_led>）。
+		 * 注意不要把它和"背光设备"本身搞混：led-backlight 节点才是
+		 * /sys/class/backlight/* 的提供者。
+		 */
+		backlight_led: led@0 {
+			reg = <0>;
+			led-sources = <2>;
+			label = "backlight";
+			function = LED_FUNCTION_BACKLIGHT;
+			max-brightness = <2047>;
+			default-trigger = "default-on";
+		};
+	};
+};
+
+/*
+ * 背光桥：把 LM3697 的 LED 暴露成标准 backlight 设备。
+ * 面板驱动里 drm_panel_of_backlight() 会按 phandle 找到它，
+ * 从而在 panel enable/disable 时自动开关背光。
+ */
+/ {
+	a57_backlight: backlight {
+		compatible = "led-backlight";
+		leds = <&backlight_led>;
+		brightness-levels = <0 255>;
+		num-interpolated-steps = <255>;
+		default-brightness-level = <128>;
+	};
+};
+
+/*
+ * ---- FPC1020 指纹（与 Home 键共用）----
+ *
+ * 4.9 的 oppo-msm8937/msm8937-mtp.dtsi：
+ *   fpc_fpc1020 {
+ *       compatible = "fpc,fpc1020";
+ *       fpc,irq-gpio = <&tlmm 38 0x00>;
+ *       vdd_io-supply = <&pm8937_l6>;
+ *   };
+ * 驱动本体见 drivers/input/misc/fpc1020_tee.c（从 4.19/4.9 移植）。
+ *
+ * ⚠ 放在根节点下、而不是 &soc 里：mainline 的 soc 是 simple-bus，
+ * 子节点必须带 reg，否则 dtc 每个节点报一条 simple_bus_reg 警告。
+ * 这两个节点都是 platform driver 按 compatible 绑定的，不需要地址。
+ */
+/ {
+	fpc1020: fpc-fpc1020 {
+		compatible = "fpc,fpc1020";
+
+		/*
+		 * mainline 风格的属性名：驱动里是 devm_gpiod_get(dev, "irq", ...)，
+		 * 对应 "irq-gpios"。vendor 的 "fpc,irq-gpio" 在 gpiolib-of 里
+		 * 只有 con_id 完全匹配时才认，而 driver 用的 con_id 是 "irq"，
+		 * 所以必须写成标准名，不能沿用 vendor 的拼法。
+		 */
+		irq-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
+		vdd_io-supply = <&pm8937_l6>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&fpc_irq_default>;
+	};
+
+	/*
+	 * OPPO 的 device info 节点。mainline 的 drivers/soc/oppo/device_info.c
+	 * 按这些 Hw,* 属性读机型的硬件版本分压，
+	 * 取值来自 4.9 的 oppo-msm8937/msm8937-mtp.dtsi（同一份文件同时服务
+	 * R9s 与 A57，引脚是平台级的，不是机型级的）。
+	 */
+	devinfo {
+		compatible = "oppo-devinfo";
+
+		Hw,operator-gpio1 = <&tlmm 20 GPIO_ACTIVE_HIGH>;
+		Hw,operator-gpio2 = <&tlmm 21 GPIO_ACTIVE_HIGH>;
+		Hw,operator-gpio3 = <&tlmm 22 GPIO_ACTIVE_HIGH>;
+
+		Hw,sub_hwid_1 = <&tlmm 19 GPIO_ACTIVE_HIGH>;
+		Hw,audio_hwid_1 = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&hw_operator_gpio_active>;
+	};
+};
+
+/*
+ * ---- 引脚 ---- */
+&tlmm {
+	/*
+	 * 保留引脚：只有 <0 4>（前四个 GPIO 被 bootloader/TZ 占着）。
+	 *
+	 * mainline 的 msm8937-xiaomi-land.dts 还保留了 <20 4>，但那是
+	 * 那块板的取法 —— A57 的 devinfo 分压脚正是 gpio19/20/21/22，
+	 * 在 Hw,operator-gpio* 里被 veinfo 驱动 gpio_request，
+	 * 如果把它们划进 reserved 就会 request 失败、机型识别不出来。
+	 * 所以这里只保留 <0 4>。
+	 */
+	gpio-reserved-ranges = <0 4>;
+
+	/* 音量键：127/128，active low，内部上拉 */
+	gpio_key_active: gpio-key-active-state {
+		pins = "gpio127", "gpio128";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	/* 触摸中断：gpio65。4.9 把这里从 pull-up 改成了 pull-down */
+	ts_int_active: ts-int-active-state {
+		pins = "gpio65";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-down;
+		input-enable;
+	};
+
+	/* 触摸复位：gpio64。4.9 把它改成了 output-low */
+	ts_reset_active: ts-reset-active-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <8>;
+		output-low;
+	};
+
+	/* SD 卡检测：gpio67 */
+	sdc2_cd_default: sdc2-cd-default-state {
+		pins = "gpio67";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* 指纹中断：gpio38 */
+	fpc_irq_default: fpc-irq-default-state {
+		pins = "gpio38";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	/* devinfo 的机型分压脚：20/21/22/19/90 */
+	hw_operator_gpio_active: hw-operator-gpio-active-state {
+		pins = "gpio19", "gpio20", "gpio21", "gpio22", "gpio90";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+};
+
+/* ---- PMIC ---- */
+
+&pm8937_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+/*
+ * PMI8950 的 WLED 不用：A57 的背光是独立的 LM3697（i2c_3 0x36）。
+ * 4.9 的 oppo-msm8937 板级文件里也没有 wled 配置。
+ */
+&pmi8950_wled {
+	status = "disabled";
+};
+
+/*
+ * PMI8950 的 LAB/IBB：A57 的 LCD 偏压走这里（4.9 的板级默认就使能）。
+ * mainline 的 qcom-labibb-regulator 认 "qcom,pmi8998-lab-ibb"，
+ * pmi8950.dtsi 里已经带了这个 fallback compatible，不用改。
+ */
+
+/*
+ * ---- RPM 调节器（PM8937）----
+ *
+ * 取值照 4.9 的 msm8937-regulator.dtsi + 4.19 的 oppo-msm8937/msm8937-regulator.dtsi：
+ *   l5  1.8V  eMMC IO / WCNSS 数字 / GPU
+ *   l6  1.8V  触摸 IO / DSI IO / 指纹 IO / 摄像头
+ *   l8  2.9V  eMMC
+ *   l10 2.8V  触摸 2.8V 之外的另一路（摄像头/传感器）
+ *   l11 2.95V SD 卡
+ *   l12 1.8~2.95V SD IO
+ *   l22 1.8V  （4.19 的 A57 覆盖层把 l22 设成 1.8~1.9V）
+ * 没有写到的轨保持 RPM/ABL 的默认值 —— 4.19 的 A57 配置同样只覆盖了
+ * l22 这一条，其余沿用平台默认，这里照做以降低误伤风险。
+ */
+&rpm_requests {
+	regulators-0 {
+		compatible = "qcom,rpm-pm8937-regulators";
+
+		vdd_s1-supply = <&vph_pwr>;
+		vdd_s2-supply = <&vph_pwr>;
+		vdd_s3-supply = <&vph_pwr>;
+		vdd_s4-supply = <&vph_pwr>;
+
+		vdd_l1_l19-supply = <&pm8937_s3>;
+		vdd_l2_l23-supply = <&pm8937_s3>;
+		vdd_l3-supply = <&pm8937_s3>;
+		vdd_l4_l5_l6_l7_l16-supply = <&pm8937_s4>;
+		vdd_l8_l11_l12_l17_l22-supply = <&vph_pwr>;
+		vdd_l9_l10_l13_l14_l15_l18-supply = <&vph_pwr>;
+
+		pm8937_s3: s3 {
+			regulator-min-microvolt = <1300000>;
+			regulator-max-microvolt = <1300000>;
+		};
+
+		pm8937_s4: s4 {
+			regulator-min-microvolt = <2050000>;
+			regulator-max-microvolt = <2050000>;
+		};
+
+		/* DSI 的 vdda 接在这条轨上（4.9 的 msm8937-mdss.dtsi） */
+		pm8937_l2: l2 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+
+		pm8937_l5: l5 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8937_l6: l6 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
+		};
+
+		pm8937_l7: l7 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8937_l8: l8 {
+			regulator-min-microvolt = <2850000>;
+			regulator-max-microvolt = <2900000>;
+		};
+
+		pm8937_l9: l9 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
+		pm8937_l10: l10 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <3000000>;
+		};
+
+		pm8937_l11: l11 {
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-allow-set-load;
+			regulator-system-load = <200000>;
+		};
+
+		pm8937_l12: l12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		/* WCNSS 的 vddrfa，4.9/4.19 的 A57 板级都接这条 */
+		pm8937_l19: l19 {
+			regulator-min-microvolt = <1225000>;
+			regulator-max-microvolt = <1350000>;
+		};
+
+		/*
+		 * 4.19 的 A57 覆盖层只改了这一条：
+		 *   rpm-regulator-ldoa22 { 1800000 ~ 1900000, init-voltage 1800000 }
+		 */
+		pm8937_l22: l22 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1900000>;
+		};
+	};
+};
+
+/* WCNSS（WiFi/BT）供电，照 mainline 的 msm8937 板级写法 */
+&wcnss {
+	vddpx-supply = <&pm8937_l5>;
+	status = "okay";
+};
+
+&wcnss_iris {
+	compatible = "qcom,wcn3620";
+	vddxo-supply = <&pm8937_l7>;
+	vddrfa-supply = <&pm8937_l19>;
+	vddpa-supply = <&pm8937_l9>;
+	vdddig-supply = <&pm8937_l5>;
+};
+
+&wcnss_mem {
+	status = "okay";
+};
+
+&xo_board {
+	clock-frequency = <19200000>;
+};
+
+&sleep_clk {
+	clock-frequency = <32768>;
+};

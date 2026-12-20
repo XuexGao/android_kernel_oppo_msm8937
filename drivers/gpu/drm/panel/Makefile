@@ -139,3 +139,5 @@ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
 obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
 obj-$(CONFIG_DRM_PANEL_OPPO_EA8064) += panel-oppo-ea8064.o
 obj-$(CONFIG_DRM_PANEL_JDI_R63452) += panel-oppo-jdi-r63452.o
+obj-$(CONFIG_DRM_PANEL_OPPO_A57_HX8394F) += panel-oppo-a57-hx8394f.o
+obj-$(CONFIG_DRM_PANEL_OPPO_A57_NT35521S) += panel-oppo-a57-nt35521s.o

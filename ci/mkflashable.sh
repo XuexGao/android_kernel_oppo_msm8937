@@ -47,6 +47,12 @@ cd "$(git rev-parse --show-toplevel)"
 OUT="${1:-out}"
 ZIP_NAME="${2:-}"
 
+# 目标机型。默认保持原来的 R9s/R9sk（旧调用方不用改）；
+# A57 构建由 CI 传 OPPO_DTBS="msm8937-oppo-a57.dtb" 等。
+OPPO_DTBS="${OPPO_DTBS:-msm8953-oppo-r9s.dtb msm8953-oppo-r9sk.dtb}"
+OPPO_DTB_IDS_FILE="${OPPO_DTB_IDS_FILE:-msm8953-oppo-dtb-ids.txt}"
+OPPO_ZIP_PREFIX="${OPPO_ZIP_PREFIX:-r9s}"
+
 if [ ! -d "$OUT" ]; then
   echo "ERROR: 输出目录 '$OUT' 不存在" >&2
   exit 1
@@ -85,11 +91,11 @@ cp "$OUT/Image.gz-dtb" Image.gz-dtb
 # "MSM8953 + PMI8950 MTP"，而我们的 DTB 里写的是 "OPPO R9sk"。
 #
 # 所以必须把我们的 dtb 作为独立 dt 覆盖掉原厂的。
-for d in msm8953-oppo-r9s.dtb msm8953-oppo-r9sk.dtb; do
+for d in $OPPO_DTBS; do
   [ -f "$OUT/$d" ] && cp "$OUT/$d" "./$d"
 done
 # msm_id/board_id 由构建阶段用 dtc 提取好，刷机时直接读，避免在设备上解析 FDT
-[ -f "$OUT/msm8953-oppo-dtb-ids.txt" ] && cp "$OUT/msm8953-oppo-dtb-ids.txt" .
+[ -f "$OUT/$OPPO_DTB_IDS_FILE" ] && cp "$OUT/$OPPO_DTB_IDS_FILE" .
 
 # 保险：必须已经在 ak3-tpl 里
 [ -f anykernel.sh ] || { echo "不在 ak3-tpl 目录，anykernel.sh 不存在" >&2; exit 1; }
@@ -126,15 +132,27 @@ sed -i 's|^do.cleanup=.*|do.cleanup=1;|'        anykernel.sh
 #   · 裸 FDT（魔数 d00dfeed）—— 直接拷贝对应机型 dtb
 #   · QCDT（魔数 'QCDT'）    —— 生成只含我们 dtb 的 QCDT 表
 #
-# 按 board-id 选机型：<8 0 16017> → r9s，<8 0 16027> → r9sk
+# 按 board-id 选机型：<8 0 16017> → r9s，<8 0 16027> → r9sk；
+# A57 是 <8 0 16061>，映射表来自构建期的 ids 文件，脚本里不再硬编码。
 # ---------------------------------------------------------------------------
 cat > ak3-oppo-replace-dt.sh <<'AKDT'
 AK_BOARD_ID="$(cat /proc/device-tree/qcom,board-id 2>/dev/null | tr -d '\0' | od -An -tx1 | tr -d ' \n')"
-case "$AK_BOARD_ID" in
-  *3e91*) AK_DTB_NAME=msm8953-oppo-r9s.dtb ;;
-  *3e9b*) AK_DTB_NAME=msm8953-oppo-r9sk.dtb ;;
-  *)      AK_DTB_NAME=msm8953-oppo-r9sk.dtb ;;
-esac
+# 按 ids 文件选机型：每行 "dtb文件名 msm_id board_id"（十进制）。
+# board-id 在 DT 里是 3 个大端 cell：<8 board qc>，所以设备上 od 出来的
+# 十六进制串里，最后 8 位就是 board 号；把它与 ids 文件里的第三列比对。
+AK_DTB_IDS_FILE="@@DTB_IDS@@"
+AK_DTB_NAME=""
+if [ -f "$AK_DTB_IDS_FILE" ]; then
+  while read -r ak_d ak_mid ak_bid; do
+    [ -n "$ak_d" ] || continue
+    ak_hx="$(printf '%08x' "$ak_bid" 2>/dev/null)" || continue
+    case "$AK_BOARD_ID" in
+      *"$ak_hx") AK_DTB_NAME="$ak_d"; break ;;
+    esac
+  done < "$AK_DTB_IDS_FILE"
+  # 板号不在表里时退回表的第一项（与旧版 "*) -> r9sk" 的兜底语义一致）
+  [ -n "$AK_DTB_NAME" ] || AK_DTB_NAME="$(awk 'NR==1{print $1}' "$AK_DTB_IDS_FILE")"
+fi
 ui_print "  board-id=${AK_BOARD_ID:-unknown} -> $AK_DTB_NAME"
 
 if [ -f "$AK_DTB_NAME" ] && [ -d "$SPLITIMG" ]; then
@@ -160,7 +178,7 @@ if [ -f "$AK_DTB_NAME" ] && [ -d "$SPLITIMG" ]; then
     case "$AK_MAGIC" in
       51434454*)   # "QCDT"
         ui_print "  原厂 dt 是 QCDT 格式，生成新的 QCDT"
-        # msm_id / board_id 由构建阶段写进 msm8953-oppo-dtb-ids.txt
+        # msm_id / board_id 由构建阶段写进 OPPO_DTB_IDS_FILE（默认 msm8953-oppo-dtb-ids.txt）
         # （格式：机型文件名 msm_id board_id，每行一条）。
         # 刷机时直接读这个文本，不再在设备上解析 FDT 二进制 ——
         # 手写 FDT 解析器太容易出错（对齐、NOP、END_NODE 的细节），
@@ -173,7 +191,7 @@ dtb = open(dtb_path, 'rb').read()
 base = os.path.basename(dtb_path)
 
 msm_id = board_id = None
-ids_file = 'msm8953-oppo-dtb-ids.txt'
+ids_file = '@@DTB_IDS@@'
 if os.path.exists(ids_file):
     for line in open(ids_file):
         parts = line.split()
@@ -182,13 +200,15 @@ if os.path.exists(ids_file):
             break
 
 if msm_id is None or board_id is None:
-    # 兜底：按机型名硬编码（本仓库只有这两个机型）
-    if 'r9sk' in base:
+    # 兜底：ids 文件不可用时按机型名猜（只有确实存在的老机型才写在这里）
+    if base == 'msm8937-oppo-a57.dtb':
+        msm_id, board_id = 313, 16061
+    elif 'r9sk' in base:
         msm_id, board_id = 293, 16027
     elif 'r9s' in base:
         msm_id, board_id = 293, 16017
     else:
-        msm_id, board_id = 293, 16027
+        raise SystemExit(f"no msm-id/board-id for {base} in {ids_file}")
 
 # QCDT: magic 'QCDT'(4) + version=1(4) + num_entries=1(4)
 #       + entry[20] = platform_id/variant_id/soc_rev/offset/size
@@ -218,6 +238,8 @@ PYQCDT
   fi
 fi
 AKDT
+# 把 ids 文件名填进刚生成的钩子（heredoc 是 quoted 的，避免 shell 提前展开）
+sed -i "s|@@DTB_IDS@@|${OPPO_DTB_IDS_FILE}|g" ak3-oppo-replace-dt.sh
 
 # 在 split_boot 之后插入 dt 替换钩子（此时 $SPLITIMG 已生成）
 # 说明：树内 AnyKernel3 模板（来自 4.9 分支）本来就是 split_boot/flash_boot，
@@ -289,7 +311,7 @@ if count == 0:
     print('         或 dtbs 没编出来。刷进去 ABL 会退回它内置的 CAF DTB。', file=sys.stderr)
     sys.exit(1)
 
-# 上限检查：只应包含本机型（r9s + r9sk）两个 dtb。
+# 上限检查：只应包含本机型的 dtb（R9s/R9sk 两个，或 A57 一个）。
 # mainline 的 dtb-y 有 1193 个条目，如果用
 #     find dts/ -name *.dtb
 # 就会把全部机型都拼进去 —— 体积暴涨，而且 CAF 的 ABL 是按
@@ -298,7 +320,7 @@ if count == 0:
 EXPECTED_MAX = 4
 if count > EXPECTED_MAX:
     print(f'自检失败：Image.gz-dtb 里含 {count} 个 dtb，超过上限 {EXPECTED_MAX}', file=sys.stderr)
-    print('         应该只拼 msm8953-oppo-r9s/r9sk 两个机型。', file=sys.stderr)
+    print('         应该只拼本机型的 dtb（见 arch/arm64/boot/Makefile 的 CAF_DTB_NAMES / OPPO_VARIANT）。', file=sys.stderr)
     print('         检查 arch/arm64/boot/Makefile 的 CAF_DTB_NAMES。', file=sys.stderr)
     sys.exit(1)
 
@@ -309,7 +331,7 @@ for o in offsets:
 PYDTB
 
 if [ -z "$ZIP_NAME" ]; then
-  ZIP_NAME="r9s-android-7.3-$(date +%Y%m%d).zip"
+  ZIP_NAME="${OPPO_ZIP_PREFIX}-android-7.3-$(date +%Y%m%d).zip"
 fi
 
 # 有 zip 就用，没有就退化用 python（CI 上装了 zip，本地可能没有）

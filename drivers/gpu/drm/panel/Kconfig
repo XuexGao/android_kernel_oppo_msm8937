@@ -1436,4 +1436,26 @@ config DRM_PANEL_JDI_R63452
 	  command-mode LCD panel found on OPPO R9sk (16027 / MSM8953).
 	  Ported from the oppo-r9s-mainline bring-up project.
 
+config DRM_PANEL_OPPO_A57_HX8394F
+	tristate "OPPO A57 BOE HX8394F panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for the BOE HX8394F
+	  720x1280 video-mode panel found on OPPO A57 (16061 / MSM8940).
+	  Init and timing tables transcribed from the downstream vendor tree
+	  (arch/arm64/boot/dts/qcom/oppo-msm8937/ in the 4.9/4.19 branches).
+
+config DRM_PANEL_OPPO_A57_NT35521S
+	tristate "OPPO A57 BOE NT35521S panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for the BOE NT35521S
+	  720x1280 video-mode panel that some OPPO A57 (16061 / MSM8940)
+	  batches ship with. Init and timing tables transcribed from the
+	  downstream vendor tree (4.9/4.19 branches of this repository).
+
 endmenu
