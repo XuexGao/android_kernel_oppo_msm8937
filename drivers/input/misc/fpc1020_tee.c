@@ -259,7 +259,7 @@ static void fpc1020_irq_set_enabled(struct fpc1020_data *fpc1020, bool enable,
 /* sysfs：FPC HAL 依赖的 4 个节点                                      */
 /* ------------------------------------------------------------------ */
 
-/**
+/*
  * sysf node to check the interrupt status of the sensor, the interrupt
  * handler should perform sysf_notify to allow userland to poll the node.
  *
@@ -275,7 +275,7 @@ static ssize_t fpc1020_irq_show(struct device *dev,
 	return sysfs_emit(buf, "%d\n", value);
 }
 
-/**
+/*
  * writing to the irq node will just drop a printk message
  * and return success, used for latency measurement.
  */

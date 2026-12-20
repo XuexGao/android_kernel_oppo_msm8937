@@ -739,36 +739,33 @@ static int a57_nt35521s_probe(struct mipi_dsi_device *dsi)
 
 	/*
 	 * devm_drm_panel_add() instead of drm_panel_add(): it also registers a
-	 * devres action that unlinks the panel, so a probe failure after this
-	 * point (or a later device removal) cannot leave a dangling panel on the
-	 * global list. Note we deliberately do NOT call drm_panel_unprepare()
-	 * from remove(): drm_panel.c warns about exactly that ("Your panel driver
-	 * incorrectly calls drm_panel_unprepare() in its shutdown routine").
+	 * devres action (drm_panel_remove) that unlinks the panel, so a probe
+	 * failure after this point cannot leave a dangling panel on the global
+	 * list. Because devres owns the remove, we must NOT call
+	 * drm_panel_remove() ourselves anywhere - that would drop the reference
+	 * twice. Every other in-tree devm_drm_panel_add() user does the same.
+	 *
+	 * We also deliberately do not call drm_panel_unprepare() from remove():
+	 * drm_panel.c warns about exactly that ("Your panel driver incorrectly
+	 * calls drm_panel_unprepare() in its shutdown routine").
 	 */
 	ret = devm_drm_panel_add(dev, &ctx->panel);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to add panel\n");
 
-	ret = mipi_dsi_attach(dsi);
-	if (ret < 0) {
-		dev_err_probe(dev, ret, "failed to attach to DSI host\n");
-		drm_panel_remove(&ctx->panel);
-		return ret;
-	}
-
-	return 0;
+	return mipi_dsi_attach(dsi);
 }
 
 static void a57_nt35521s_remove(struct mipi_dsi_device *dsi)
 {
-	struct oppo_panel *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
 		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
 
-	drm_panel_remove(&ctx->panel);
+	/* 面板本体由 devm_drm_panel_add() 注册的 devres 动作负责 unlink，
+	 * 这里不能再 drm_panel_remove()（会多 release 一次引用）。 */
 }
 
 static const struct of_device_id a57_nt35521s_of_match[] = {

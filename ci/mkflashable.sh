@@ -136,7 +136,13 @@ sed -i 's|^do.cleanup=.*|do.cleanup=1;|'        anykernel.sh
 # A57 是 <8 0 16061>，映射表来自构建期的 ids 文件，脚本里不再硬编码。
 # ---------------------------------------------------------------------------
 cat > ak3-oppo-replace-dt.sh <<'AKDT'
-AK_BOARD_ID="$(cat /proc/device-tree/qcom,board-id 2>/dev/null | tr -d '\0' | od -An -tx1 | tr -d ' \n')"
+# ⚠ 不要在这里用 `tr -d '\0'`：board-id 是 "3 个大端 32 位 cell"，
+# 每个 cell 的高位字节本来就是 00，删掉 NUL 会把编码拍扁。
+#   原始字节 <8 0 16061> = 00 00 00 08 | 00 00 00 00 | 00 00 3e bd
+#   删 NUL 后 -> "083ebd"（12 个十六进制字符），和下面的 8 位模式永远对不上
+#   保留全部字节 -> "00000008000000000000 3ebd"（24 个），末 8 位即 board 号
+# od 只是把每个字节渲染成两位十六进制，NUL 变成 "00"，所以这里只需去掉空白。
+AK_BOARD_ID="$(cat /proc/device-tree/qcom,board-id 2>/dev/null | od -An -tx1 | tr -d ' \n')"
 # 按 ids 文件选机型：每行 "dtb文件名 msm_id board_id"（十进制）。
 # board-id 在 DT 里是 3 个大端 cell：<8 board qc>，所以设备上 od 出来的
 # 十六进制串里，最后 8 位就是 board 号；把它与 ids 文件里的第三列比对。
@@ -150,7 +156,10 @@ if [ -f "$AK_DTB_IDS_FILE" ]; then
       *"$ak_hx") AK_DTB_NAME="$ak_d"; break ;;
     esac
   done < "$AK_DTB_IDS_FILE"
-  # 板号不在表里时退回表的第一项（与旧版 "*) -> r9sk" 的兜底语义一致）
+  # 板号不在表里时退回表的第一项。
+  # 注意：旧版硬编码表的兜底是 r9sk，这里退化成"表的第一项"（R9s 包里是 r9s），
+  # 语义并不严格相同 —— 但两张表都只服务同一家族，且下面会 ui_print 出实际
+  # 选中的 dtb，刷机日志里能直接看到，不存在静默选错的可能。
   [ -n "$AK_DTB_NAME" ] || AK_DTB_NAME="$(awk 'NR==1{print $1}' "$AK_DTB_IDS_FILE")"
 fi
 if [ -z "$AK_DTB_NAME" ]; then
