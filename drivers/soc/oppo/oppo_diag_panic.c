@@ -28,14 +28,27 @@
 #include <linux/timer.h>
 #include <linux/reboot.h>
 #include <linux/kmsg_dump.h>
+#include <linux/workqueue.h>
 
 static unsigned int seconds;
 module_param(seconds, uint, 0644);
 MODULE_PARM_DESC(seconds, "Force a panic N seconds after boot (0 = disabled)");
 
 static struct timer_list oppo_diag_timer;
+static void oppo_diag_panic_work_fn(struct work_struct *work);
+static DECLARE_WORK(oppo_diag_work, oppo_diag_panic_work_fn);
 
+/*
+ * 定时器回调运行在 softirq 上下文，而 kernel_restart() 会睡眠（blocking
+ * notifier、syscore_shutdown、kmsg_dump(SHUTDOWN) 等），不能直接在里面调。
+ * 定时器只负责把实际工作排到系统工作队列，在进程上下文里完成。
+ */
 static void oppo_diag_panic_fn(struct timer_list *t)
+{
+	schedule_work(&oppo_diag_work);
+}
+
+static void oppo_diag_panic_work_fn(struct work_struct *work)
 {
 	/*
 	 * N 秒后先把整段 log_buf 以 PANIC 理由写进 ramoops 的 record 区

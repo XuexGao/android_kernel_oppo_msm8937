@@ -454,6 +454,7 @@ jobs:
                         "CONFIG_HARDLOCKUP_DETECTOR=y" \
                         "CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y" \
                         "CONFIG_OPPO_DIAG_PANIC=y" \
+                        "CONFIG_POWER_RESET_QCOM_PON=y" \
                         "CONFIG_CMDLINE_EXTEND=y"; do
               grep -qxF "$pair" .config && echo "  OK   $pair" || { echo "  MISS $pair"; fail=1; }
             done
@@ -463,6 +464,11 @@ jobs:
             grep -qE '^CONFIG_CMDLINE=".*oppo_diag_panic\.seconds=' .config \
               && echo "  OK   CMDLINE 含 oppo_diag_panic.seconds" \
               || { echo "  MISS CMDLINE 含 oppo_diag_panic.seconds"; fail=1; }
+            # seconds=0 等于关掉定时器（下游调试时曾改成 0 并忘记恢复），
+            # 那样 -diag 包不会 dump 也不会自动重启。这里要求必须是非零秒数。
+            grep -qE '^CONFIG_CMDLINE=".*oppo_diag_panic\.seconds=[1-9][0-9]*' .config \
+              && echo "  OK   CMDLINE 含非零 oppo_diag_panic.seconds" \
+              || { echo "  MISS CMDLINE 的 oppo_diag_panic.seconds 为 0/缺失"; fail=1; }
             [ "$fail" = 0 ] || { echo "::error::诊断项未生效"; exit 1; }
           fi
 
