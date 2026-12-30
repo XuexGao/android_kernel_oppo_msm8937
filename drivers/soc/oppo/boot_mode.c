@@ -64,7 +64,14 @@ static int __init oppo_charger_reboot(void)
     if (NULL == substr)
 		return 0;
     substr += strlen("oppo_charger_present=");
-	for (i = 0; substr[i] != ' '; i++) {
+	/*
+	 * 与 oppo_project.c 的 btb_low_bat_chg 解析同问题：原实现没有检查
+	 * 字符串结尾与目标缓冲区大小，值 ≥ sizeof(charger_reboot)（16）字节
+	 * 或该参数是 cmdline 最后一项时，会越界写到全局数组之外。
+	 * 这里按 NUL/空格/sizeof-1 截断。
+	 */
+	for (i = 0; substr[i] && substr[i] != ' ' &&
+		    i < (int)sizeof(charger_reboot) - 1; i++) {
         charger_reboot[i] = substr[i];
     }
     charger_reboot[i] = '\0';
