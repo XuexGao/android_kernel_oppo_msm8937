@@ -27,6 +27,7 @@
 #include <linux/panic.h>
 #include <linux/timer.h>
 #include <linux/reboot.h>
+#include <linux/kmsg_dump.h>
 
 static unsigned int seconds;
 module_param(seconds, uint, 0644);
@@ -37,11 +38,20 @@ static struct timer_list oppo_diag_timer;
 static void oppo_diag_panic_fn(struct timer_list *t)
 {
 	/*
-	 * 20 秒后直接将 boot 模式写为 recovery 并重启，让设备自动进 TWRP
-	 * 读 pstore（ramoops 的 console 区会被 TWRP 覆盖，但 record 区保留）。
-	 * 先 kmsg_dump(KMSG_DUMP_PANIC) 不行：panic 会停住不重启。
+	 * N 秒后先把整段 log_buf 以 PANIC 理由写进 ramoops 的 record 区
+	 * （dmesg-ramoops-N，TWRP 启动不会覆盖它），再重启到 recovery，
+	 * 让设备自动进 TWRP 读转储。
+	 *
+	 * ⚠ 必须显式 kmsg_dump(KMSG_DUMP_PANIC)：ramoops 的 record 区只在
+	 *   kmsg dump 时写入。只调 kernel_restart() 走的是 KMSG_DUMP_SHUTDOWN
+	 *   且不会主动触发 dump，下游实测在 TWRP 里看不到 dmesg-ramoops
+	 *   文件。之前这里有过这一行，后来被回滚链丢了，补回来。
+	 *   这里不能用 panic()：PANIC_TIMEOUT=0 时会停住不重启，需要人工
+	 *   长按重启；直接 dump + kernel_restart("recovery") 能自动进 TWRP。
 	 */
-	pr_emerg("oppo_diag_panic: %u s elapsed, rebooting to recovery\n", seconds);
+	pr_emerg("oppo_diag_panic: %u s elapsed, dumping dmesg and rebooting to recovery\n",
+		 seconds);
+	kmsg_dump(KMSG_DUMP_PANIC);
 	kernel_restart("recovery");
 }
 
