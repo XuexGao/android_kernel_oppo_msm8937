@@ -230,7 +230,14 @@ static int __init btb_lbc_sts_init(void)
 	}
 
 	substr += strlen("btb_low_bat_chg=");
-	for (i = 0; substr[i] != ' '; i++)
+	/*
+	 * 原厂实现没有检查结尾：如果 btb_low_bat_chg= 是 cmdline 最后一项
+	 * （后面没有空格）或者值超过 31 字节，会越过字符串结尾继续读并写穿
+	 * btb_cmdline[32]（arch_initcall 阶段的越界写）。这里按 NUL/空格/
+	 * 缓冲区大小同时截断。
+	 */
+	for (i = 0; substr[i] && substr[i] != ' ' &&
+		    i < (int)sizeof(btb_cmdline) - 1; i++)
 		btb_cmdline[i] = substr[i];
 
 	btb_cmdline[i] = '\0';
