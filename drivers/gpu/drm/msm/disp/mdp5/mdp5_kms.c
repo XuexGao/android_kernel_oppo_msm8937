@@ -33,6 +33,81 @@ static bool mdp5_splash_live(void)
 	       strstr(saved_command_line, "mdss_mdp.panel=1:dsi:");
 }
 
+/*
+ * A57 (MSM8937/8940) splash handoff diagnostics.
+ *
+ * The bootloader hands over a live MDP5/DSI video stream. A black screen on
+ * this board can mean either "the kernel never reached the first atomic
+ * commit" or "the first commit silently stopped the timing generator / CTL
+ * start signal". The DRM debug traces alone cannot tell those apart when no
+ * serial console or fbcon is available, so dump the raw MDP5 state around
+ * the handoff (initial state, state before the first commit, state right
+ * after it, and every runtime-suspend of the MDP block).
+ *
+ * Gated on A57 + the bootloader splash marker so other boards are unaffected.
+ */
+static bool mdp5_splash_snapshot_done;
+static bool mdp5_splash_pre_done;
+
+static void mdp5_splash_dump(struct mdp5_kms *mdp5_kms, const char *tag)
+{
+	struct mdp5_cfg *config;
+	struct drm_crtc *crtc;
+	u32 disp_intf, hw_version;
+	int i;
+
+	if (!mdp5_splash_live() || !mdp5_kms->cfg)
+		return;
+
+	config = mdp5_cfg_get_config(mdp5_kms->cfg);
+	if (!config || !config->hw)
+		return;
+
+	hw_version = mdp5_read(mdp5_kms, REG_MDP5_HW_VERSION);
+	disp_intf = mdp5_read(mdp5_kms, REG_MDP5_DISP_INTF_SEL);
+	DRM_DEV_INFO(mdp5_kms->dev->dev,
+		     "splash %s: HW_VERSION=0x%08x DISP_INTF_SEL=0x%08x INTR_EN=0x%08x INTR_STATUS=0x%08x enable_count=%d\n",
+		     tag, hw_version, disp_intf,
+		     mdp5_read(mdp5_kms, REG_MDP5_INTR_EN),
+		     mdp5_read(mdp5_kms, REG_MDP5_INTR_STATUS),
+		     mdp5_kms->enable_count);
+
+	for (i = 0; i < ARRAY_SIZE(config->hw->intf.base); i++) {
+		if (!config->hw->intf.base[i])
+			continue;
+		DRM_DEV_INFO(mdp5_kms->dev->dev,
+			     "splash %s: INTF%d TE=%u FLCE=0x%08x FC=0x%08x LC=0x%08x HSYNC=0x%08x DHCTL=0x%08x\n",
+			     tag, i,
+			     mdp5_read(mdp5_kms, REG_MDP5_INTF_TIMING_ENGINE_EN(i)),
+			     mdp5_read(mdp5_kms, REG_MDP5_INTF_FRAME_LINE_COUNT_EN(i)),
+			     mdp5_read(mdp5_kms, REG_MDP5_INTF_FRAME_COUNT(i)),
+			     mdp5_read(mdp5_kms, REG_MDP5_INTF_LINE_COUNT(i)),
+			     mdp5_read(mdp5_kms, REG_MDP5_INTF_HSYNC_CTL(i)),
+			     mdp5_read(mdp5_kms, REG_MDP5_INTF_DISPLAY_HCTL(i)));
+	}
+
+	drm_for_each_crtc(crtc, mdp5_kms->dev) {
+		struct mdp5_crtc_state *mdp5_cstate;
+		struct mdp5_ctl *ctl;
+		int ctl_id;
+
+		if (!crtc->state)
+			continue;
+		mdp5_cstate = to_mdp5_crtc_state(crtc->state);
+		ctl = mdp5_cstate->ctl;
+		if (!ctl)
+			continue;
+		ctl_id = mdp5_ctl_get_ctl_id(ctl);
+		if (ctl_id < 0)
+			continue;
+		DRM_DEV_INFO(mdp5_kms->dev->dev,
+			     "splash %s: %s active=%d CTL%d_OP=0x%08x CTL%d_FLUSH=0x%08x\n",
+			     tag, crtc->name, crtc->state->active, ctl_id,
+			     mdp5_read(mdp5_kms, REG_MDP5_CTL_OP(ctl_id)),
+			     ctl_id,
+			     mdp5_read(mdp5_kms, REG_MDP5_CTL_FLUSH(ctl_id)));
+	}
+}
 static int mdp5_hw_init(struct msm_kms *kms)
 {
 	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(kms));
@@ -75,6 +150,7 @@ static int mdp5_hw_init(struct msm_kms *kms)
 	if (mdp5_splash_live()) {
 		DRM_DEV_INFO(dev,
 			     "bootloader splash live: keep INTF/CTL config (4.19-style handoff)\n");
+		mdp5_splash_dump(mdp5_kms, "hw-init");
 	} else {
 		spin_lock_irqsave(&mdp5_kms->resource_lock, flags);
 		mdp5_write(mdp5_kms, REG_MDP5_DISP_INTF_SEL, 0);
@@ -195,6 +271,11 @@ static void mdp5_prepare_commit(struct msm_kms *kms, struct drm_atomic_commit *s
 
 	if (mdp5_kms->smp)
 		mdp5_smp_prepare_commit(mdp5_kms->smp, &global_state->smp);
+
+	if (mdp5_splash_live() && !mdp5_splash_pre_done) {
+		mdp5_splash_pre_done = true;
+		mdp5_splash_dump(mdp5_kms, "pre-first-commit");
+	}
 }
 
 static void mdp5_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
@@ -220,6 +301,11 @@ static void mdp5_complete_commit(struct msm_kms *kms, unsigned crtc_mask)
 
 	if (mdp5_kms->smp)
 		mdp5_smp_complete_commit(mdp5_kms->smp, &global_state->smp);
+
+	if (mdp5_splash_live() && !mdp5_splash_snapshot_done) {
+		mdp5_splash_snapshot_done = true;
+		mdp5_splash_dump(mdp5_kms, "after-first-commit");
+	}
 }
 
 static void mdp5_destroy(struct mdp5_kms *mdp5_kms);
@@ -612,6 +698,11 @@ static int mdp5_kms_init(struct drm_device *dev)
 	dev->max_vblank_count = 0; /* max_vblank_count is set on each CRTC */
 	dev->vblank_disable_immediate = true;
 
+	if (mdp5_splash_live()) {
+		mdp5_splash_pre_done = false;
+		mdp5_splash_snapshot_done = false;
+	}
+
 	return 0;
 }
 
@@ -930,6 +1021,8 @@ static __maybe_unused int mdp5_runtime_suspend(struct device *dev)
 
 	DBG("");
 
+	mdp5_splash_dump(mdp5_kms, "runtime-suspend");
+
 	return mdp5_disable(mdp5_kms);
 }
 
@@ -938,10 +1031,14 @@ static __maybe_unused int mdp5_runtime_resume(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(priv->kms));
+	int ret;
 
 	DBG("");
 
-	return mdp5_enable(mdp5_kms);
+	ret = mdp5_enable(mdp5_kms);
+	mdp5_splash_dump(mdp5_kms, "runtime-resume");
+
+	return ret;
 }
 
 static const struct dev_pm_ops mdp5_pm_ops = {
