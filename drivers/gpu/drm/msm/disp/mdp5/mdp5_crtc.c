@@ -545,6 +545,16 @@ static void mdp5_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	pm_runtime_get_sync(dev);
 
+	/*
+	 * A57 splash handoff: the MDP reference taken in mdp5_kms_init() to
+	 * keep the bootloader's live scanout clocked is now superseded by the
+	 * CRTC's own reference (released in mdp5_crtc_atomic_disable()).
+	 */
+	if (mdp5_kms->splash_rpm_held) {
+		mdp5_kms->splash_rpm_held = false;
+		pm_runtime_put_sync(dev);
+	}
+
 	if (mdp5_crtc->lm_cursor_enabled) {
 		/*
 		 * Restore LM cursor state, as it might have been lost

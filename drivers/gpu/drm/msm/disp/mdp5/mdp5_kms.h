@@ -64,6 +64,13 @@ struct mdp5_kms {
 
 	bool rpm_enabled;
 
+	/*
+	 * A57 splash handoff: the MDP power/clock reference is held from
+	 * mdp5_kms_init() until the first atomic commit finishes, so the
+	 * bootloader's live scanout is not clock-gated before DRM takes over.
+	 */
+	bool splash_rpm_held;
+
 	struct mdp_irq error_handler;
 
 	int enable_count;

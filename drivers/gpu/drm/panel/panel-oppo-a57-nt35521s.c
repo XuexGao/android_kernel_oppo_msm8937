@@ -543,6 +543,24 @@ static int a57_nt35521s_send(struct oppo_panel *ctx,
 	return 0;
 }
 
+/*
+ * 驱动一根面板控制线到指定电平。描述符以 GPIOD_ASIS 申请，方向由这里
+ * 第一次确定；gpiod_direction_output() 先设置输出电平再切方向，
+ * 对尚未是输出的线也能生效（gpiod_set_value 会因 !IS_OUT 返回 -EPERM）。
+ * 描述符可空（可选 GPIO 没在 DT 里给出）。
+ */
+static void a57_gpio_drive(struct oppo_panel *ctx, struct gpio_desc *desc,
+			   int value)
+{
+	int ret;
+
+	if (!desc)
+		return;
+	ret = gpiod_direction_output(desc, value);
+	if (ret)
+		dev_warn(&ctx->dsi->dev, "gpio drive %d failed: %d\n", value, ret);
+}
+
 static int a57_nt35521s_power_on(struct oppo_panel *ctx)
 {
 	int ret;
@@ -570,21 +588,28 @@ static int a57_nt35521s_power_on(struct oppo_panel *ctx)
 			goto err_lab;
 	}
 
-	/* ENP (5 V) / ENN (backlight) / LDO 1.8 V, in the vendor order. */
-	gpiod_set_value_cansleep(ctx->ldo_1p8, 1);
-	gpiod_set_value_cansleep(ctx->enable, 1);
-	gpiod_set_value_cansleep(ctx->bklight_en, 1);
+	/*
+	 * ENP (5 V) / ENN (backlight) / LDO 1.8 V, in the vendor order.
+	 * 用 gpiod_direction_output() 而不是 gpiod_set_value_cansleep()：
+	 * 接管 bootloader splash 时这三根线是以 GPIOD_ASIS 申请的（见 probe），
+	 * 那时还不是 output，直接 set_value 会返回 -EPERM 且不生效；
+	 * direction_output 会先设电平再切方向，对已是 output 的线也只是
+	 * 重写一次相同电平，不会产生毛刺。
+	 */
+	a57_gpio_drive(ctx, ctx->ldo_1p8, 1);
+	a57_gpio_drive(ctx, ctx->enable, 1);
+	a57_gpio_drive(ctx, ctx->bklight_en, 1);
 	usleep_range(5000, 6000);
 
 	/*
 	 * Vendor "qcom,mdss-dsi-reset-sequence = <1 5>, <0 5>, <1 5>":
 	 * three levels with 5 ms in between, ending deasserted.
 	 */
-	gpiod_set_value_cansleep(ctx->reset, 1);
+	a57_gpio_drive(ctx, ctx->reset, 1);
 	msleep(5);
-	gpiod_set_value_cansleep(ctx->reset, 0);
+	a57_gpio_drive(ctx, ctx->reset, 0);
 	msleep(5);
-	gpiod_set_value_cansleep(ctx->reset, 1);
+	a57_gpio_drive(ctx, ctx->reset, 1);
 	msleep(5);
 
 	return 0;
@@ -603,10 +628,10 @@ err_vdd:
 
 static void a57_nt35521s_power_off(struct oppo_panel *ctx)
 {
-	gpiod_set_value_cansleep(ctx->reset, 0);
-	gpiod_set_value_cansleep(ctx->bklight_en, 0);
-	gpiod_set_value_cansleep(ctx->enable, 0);
-	gpiod_set_value_cansleep(ctx->ldo_1p8, 0);
+	a57_gpio_drive(ctx, ctx->reset, 0);
+	a57_gpio_drive(ctx, ctx->bklight_en, 0);
+	a57_gpio_drive(ctx, ctx->enable, 0);
+	a57_gpio_drive(ctx, ctx->ldo_1p8, 0);
 
 	if (ctx->ibb)
 		regulator_disable(ctx->ibb);
@@ -642,6 +667,15 @@ static int a57_nt35521s_prepare(struct drm_panel *panel)
 		if (ret)
 			dev_warn(&ctx->dsi->dev,
 				 "bias enable failed: %d (adopting anyway)\n", ret);
+		/*
+		 * 这三根电源使能线是 bootloader 拉高的；probe 里以 GPIOD_ASIS
+		 * 申请（没有动过电平/方向）。这里显式把它们设为 output-high，
+		 * 既保证方向是输出，也不会把正在亮的屏断电。
+		 */
+		a57_gpio_drive(ctx, ctx->ldo_1p8, 1);
+		a57_gpio_drive(ctx, ctx->enable, 1);
+		a57_gpio_drive(ctx, ctx->bklight_en, 1);
+		a57_gpio_drive(ctx, ctx->reset, 1);
 		ctx->splash_done = true;
 		ctx->bl_active = true;
 		ctx->prepared = true;
@@ -991,20 +1025,28 @@ static int a57_nt35521s_probe(struct mipi_dsi_device *dsi)
 		ctx->vddio = NULL;
 	}
 
-	ctx->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+	/*
+	 * 四根面板控制线一律以 GPIOD_ASIS 申请：probe 阶段不改变
+	 * bootloader 留下的方向与电平。以前 enable/bklight-en/ldo-1p8
+	 * 用 GPIOD_OUT_LOW 申请，会在 probe 时把 bootloader 已经拉高的
+	 * 5V ENP / -5V ENN / LDO 1.8V 直接拉低 —— splash 当场熄灭，
+	 * 而 splash_adopt 路径又跳过 power_on()，屏幕再也回不来。
+	 * 真正需要时由 power_on()/power_off()/adopt 分支显式驱动。
+	 */
+	ctx->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(ctx->reset))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset), "failed to get reset gpio\n");
 
-	ctx->enable = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_LOW);
+	ctx->enable = devm_gpiod_get_optional(dev, "enable", GPIOD_ASIS);
 	if (IS_ERR(ctx->enable))
 		return dev_err_probe(dev, PTR_ERR(ctx->enable), "failed to get enable gpio\n");
 
-	ctx->bklight_en = devm_gpiod_get_optional(dev, "bklight-en", GPIOD_OUT_LOW);
+	ctx->bklight_en = devm_gpiod_get_optional(dev, "bklight-en", GPIOD_ASIS);
 	if (IS_ERR(ctx->bklight_en))
 		return dev_err_probe(dev, PTR_ERR(ctx->bklight_en),
 				     "failed to get bklight-en gpio\n");
 
-	ctx->ldo_1p8 = devm_gpiod_get_optional(dev, "ldo-1p8", GPIOD_OUT_LOW);
+	ctx->ldo_1p8 = devm_gpiod_get_optional(dev, "ldo-1p8", GPIOD_ASIS);
 	if (IS_ERR(ctx->ldo_1p8))
 		return dev_err_probe(dev, PTR_ERR(ctx->ldo_1p8), "failed to get ldo-1p8 gpio\n");
 

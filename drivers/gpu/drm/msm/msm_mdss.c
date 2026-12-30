@@ -11,10 +11,13 @@
 #include <linux/irqchip.h>
 #include <linux/irqdesc.h>
 #include <linux/irqchip/chained_irq.h>
+#include <linux/init.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/string.h>
 
 #include <linux/soc/qcom/ubwc.h>
 
@@ -309,6 +312,22 @@ static void msm_mdss_destroy(struct msm_mdss *msm_mdss)
 static int msm_mdss_reset(struct device *dev)
 {
 	struct reset_control *reset;
+
+	/*
+	 * A57 (MSM8937/8940) splash handoff: the bootloader/lk2nd leaves the
+	 * MDSS block (MDP + DSI + CTL/LM/INTF) configured and scanning out.
+	 * Asserting GCC_MDSS_BCR here resets all of that to default before
+	 * mdp5_hw_init()/mdp5_kms_init() ever run, which wipes the live
+	 * splash and makes their "keep bootloader INTF/CTL config" logic
+	 * preserve zeros. Only skip the block reset on A57 when the cmdline
+	 * says the bootloader panel is live (same marker the panel/mdp5
+	 * handoff uses); every other board keeps the upstream reset.
+	 */
+	if (of_machine_is_compatible("oppo,a57") &&
+	    strstr(saved_command_line, "mdss_mdp.panel=1:dsi:")) {
+		dev_info(dev, "splash live: skip MDSS block reset (4.19-style handoff)\n");
+		return 0;
+	}
 
 	reset = reset_control_get_optional_exclusive(dev, NULL);
 	if (!reset) {

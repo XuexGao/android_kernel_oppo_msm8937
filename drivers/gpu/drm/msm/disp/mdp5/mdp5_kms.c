@@ -9,6 +9,7 @@
 #include <linux/interconnect.h>
 #include <linux/init.h>
 #include <linux/string.h>
+#include <linux/of.h>
 #include <linux/of_irq.h>
 
 #include <drm/drm_debugfs.h>
@@ -20,6 +21,17 @@
 #include "msm_gem.h"
 #include "msm_mmu.h"
 #include "mdp5_kms.h"
+
+/*
+ * A57 (MSM8937/8940) 的 bootloader/lk2nd 在 cmdline 里用
+ * mdss_mdp.panel=1:dsi:0:<panel> 标记它已经点亮面板、MDP 正在扫描输出。
+ * 只有 A57 才做这套 handoff：R9s 走的是正常冷启动路径，不能被影响。
+ */
+static bool mdp5_splash_live(void)
+{
+	return of_machine_is_compatible("oppo,a57") &&
+	       strstr(saved_command_line, "mdss_mdp.panel=1:dsi:");
+}
 
 static int mdp5_hw_init(struct msm_kms *kms)
 {
@@ -60,7 +72,7 @@ static int mdp5_hw_init(struct msm_kms *kms)
 	 * （实测黑屏）。保持 bootloader 的配置，等首次 DRM commit
 	 * 重新编程 plane/LM/CTL/INTF 完成交接。
 	 */
-	if (strstr(saved_command_line, "mdss_mdp.panel=1:dsi:")) {
+	if (mdp5_splash_live()) {
 		DRM_DEV_INFO(dev,
 			     "bootloader splash live: keep INTF/CTL config (4.19-style handoff)\n");
 	} else {
@@ -548,7 +560,7 @@ static int mdp5_kms_init(struct drm_device *dev)
 	 * 精神：从不停流）。
 	 */
 	pm_runtime_get_sync(&pdev->dev);
-	if (strstr(saved_command_line, "mdss_mdp.panel=1:dsi:")) {
+	if (mdp5_splash_live()) {
 		DRM_DEV_INFO(&pdev->dev,
 			     "bootloader splash live: keep INTF engines running (4.19-style handoff)\n");
 	} else {
@@ -571,6 +583,19 @@ static int mdp5_kms_init(struct drm_device *dev)
 
 	kms->vm = vm;
 
+	if (mdp5_splash_live()) {
+		/*
+		 * Keep the MDP clocks/power on until the first atomic commit
+		 * completes: a plain put here would runtime-suspend the device
+		 * (mdp5_disable() gates core/axi/ahb clocks) and kill the
+		 * bootloader's live scanout before DRM ever commits a frame.
+		 * The extra reference is handed over to the CRTC in
+		 * mdp5_crtc_atomic_enable() (released in mdp5_destroy() if
+		 * no CRTC is ever enabled).
+		 */
+		pm_runtime_get_noresume(&pdev->dev);
+		mdp5_kms->splash_rpm_held = true;
+	}
 	pm_runtime_put_sync(&pdev->dev);
 
 	ret = modeset_init(mdp5_kms);
@@ -592,6 +617,10 @@ static int mdp5_kms_init(struct drm_device *dev)
 
 static void mdp5_destroy(struct mdp5_kms *mdp5_kms)
 {
+	if (mdp5_kms->splash_rpm_held) {
+		mdp5_kms->splash_rpm_held = false;
+		pm_runtime_put_sync(&mdp5_kms->pdev->dev);
+	}
 	if (mdp5_kms->rpm_enabled)
 		pm_runtime_disable(&mdp5_kms->pdev->dev);
 
