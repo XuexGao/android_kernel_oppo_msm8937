@@ -185,6 +185,17 @@ static int lm3697_init(struct lm3697 *priv)
 		goto out;
 	}
 
+	/*
+	 * CTRL_ENABLE was just cleared in hardware, so the cached per-bank
+	 * "enabled" state must be reset too. Otherwise a brightness request
+	 * that raced with this init (e.g. the default-on trigger activated
+	 * when the LED class device was registered earlier in ->probe())
+	 * would leave led->enabled non-zero while the hardware bank is
+	 * actually off, and later brightness writes would never re-enable it.
+	 */
+	for (i = 0; i < priv->num_banks; i++)
+		priv->leds[i].enabled = LED_OFF;
+
 	ret = regmap_write(priv->regmap, LM3697_OUTPUT_CONFIG, priv->bank_cfg);
 	if (ret)
 		dev_err(dev, "Cannot write OUTPUT config\n");
@@ -208,8 +219,16 @@ static int lm3697_probe_dt(struct lm3697 *priv)
 	size_t i = 0;
 	int j;
 
+	/*
+	 * GPIOD_ASIS: do not drive the hardware enable line low at request
+	 * time. On boards where the bootloader left the panel/backlight
+	 * running (continuous splash), GPIOD_OUT_LOW would switch the
+	 * backlight off for the whole probe. lm3697_init() drives the line
+	 * high explicitly right after this function returns, so the chip is
+	 * still put into a known state before any register access.
+	 */
 	priv->enable_gpio = devm_gpiod_get_optional(dev, "enable",
-						    GPIOD_OUT_LOW);
+						    GPIOD_ASIS);
 	if (IS_ERR(priv->enable_gpio))
 		return dev_err_probe(dev, PTR_ERR(priv->enable_gpio),
 					  "Failed to get enable GPIO\n");
@@ -296,7 +315,7 @@ static int lm3697_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct lm3697 *led;
-	int count;
+	int count, i;
 	int ret;
 
 	count = device_get_child_node_count(dev);
@@ -326,7 +345,26 @@ static int lm3697_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	return lm3697_init(led);
+	ret = lm3697_init(led);
+	if (ret)
+		return ret;
+
+	/*
+	 * The LED class devices were registered inside lm3697_probe_dt(), i.e.
+	 * before the hardware was initialised. A default trigger (default-on)
+	 * activated at registration queues a brightness_set_blocking() via
+	 * the LED workqueue; if it ran before lm3697_init() cleared
+	 * CTRL_ENABLE, the hardware bank ended up disabled with no further
+	 * trigger. Re-apply the requested brightness now that the chip is
+	 * properly configured, so the state is deterministic regardless of
+	 * the workqueue timing.
+	 */
+	for (i = 0; i < led->num_banks; i++)
+		if (led->leds[i].led_dev.brightness)
+			lm3697_brightness_set(&led->leds[i].led_dev,
+					      led->leds[i].led_dev.brightness);
+
+	return 0;
 }
 
 static void lm3697_remove(struct i2c_client *client)
