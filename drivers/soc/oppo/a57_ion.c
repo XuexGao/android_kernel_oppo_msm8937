@@ -57,7 +57,15 @@ static long a57_ion_alloc(struct a57_ion_client *client, unsigned int cmd,
 	if (req.mask != BIT(27) || req.flags || !req.len || req.len > SZ_16M ||
 	    req.align > PAGE_SIZE || (req.align && !is_power_of_2(req.align)))
 		return -EINVAL;
+	/*
+	 * A57 的 DTS 里还没有名为 a57-qsee-shm 的 CMA 区（下游从 A5 搬来时
+	 * 没把这块一起带过来），所以找不到专用堆时退回系统默认 CMA 堆 ——
+	 * 否则每次分配都是 -ENODEV，这个兼容层等于没起作用。
+	 * 将来在 DT 里补了 a57-qsee-shm 这个 CMA 区之后会自动优先用它。
+	 */
 	heap = dma_heap_find("a57-qsee-shm");
+	if (!heap)
+		heap = dma_heap_find("default_cma_region");
 	if (!heap)
 		return -ENODEV;
 	buf = dma_heap_buffer_alloc(heap, req.len, O_RDWR | O_CLOEXEC, 0);
@@ -157,7 +165,14 @@ static struct miscdevice a57_ion = {
 
 static int __init a57_ion_init(void)
 {
-	if (!of_machine_is_compatible("oppo,pbam00"))
+	/*
+	 * 这份代码是从 A5（oppo,pbam00）搬过来的，但服务的机型是 A57：
+	 * A57 的根节点是 compatible = "oppo,a57", "qcom,msm8940", "qcom,msm8937"。
+	 * 只判断 pbam00 的话，在 A57 上 /dev/ion 根本不会注册 —— 下游实测时
+	 * 这一层实际处于未生效状态。两个机型都放行。
+	 */
+	if (!of_machine_is_compatible("oppo,pbam00") &&
+	    !of_machine_is_compatible("oppo,a57"))
 		return 0;
 	return misc_register(&a57_ion);
 }
